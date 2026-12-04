@@ -1,0 +1,17 @@
+# 患者・スタッフの写真は絶対に公開リポジトリへ含めない
+testdata/
+*.jpg
+*.jpeg
+*.heic
+*.HEIC
+*.png
+!public/icons/*.png
+.DS_Store
+node_modules/
+dist/
+tools/validation/.venv/
+tools/validation/models/
+tools/validation/out/
+.claude/
+
+# ChatGPT用の作業ファイル（患者情報なし）は管理対象
