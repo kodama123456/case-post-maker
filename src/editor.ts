@@ -502,7 +502,7 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
     const qx = CW / 2 - M[4];
     const qy = CH * 0.4 - M[5];
     const fw2 = work[sel].shot.a.faceW;
-    const e: Ellipse = { cx: (M[3] * qx - M[2] * qy) / det, cy: (-M[1] * qx + M[0] * qy) / det, rx: fw2 * 0.16, ry: fw2 * 0.14 };
+    const e: Ellipse = { cx: (M[3] * qx - M[2] * qy) / det, cy: (-M[1] * qx + M[0] * qy) / det, rx: fw2 * 0.16, ry: fw2 * 0.096 };
     work[sel].blurs.push(e);
     selBlur = work[sel].blurs.length - 1;
     link = false;

@@ -24,7 +24,8 @@ const settings = loadSettings();
 const before: Shot[] = [];
 const after: Shot[] = [];
 let progress: Progress = '6M';
-let pairs: (PairState & { use: boolean })[] = [];
+let pairs: (PairState & { use: boolean; layout: Layout })[] = [];
+/** 新しく作るペアの並び（ペアごとに変えられる） */
 let layout: Layout = 'lr';
 let blurOn = false;
 let loading: { side: 'before' | 'after'; done: number; total: number } | null = null;
@@ -377,6 +378,7 @@ function buildPairs() {
     before: newSide(p.before),
     after: newSide(p.after),
     use: true,
+    layout,
   }));
 }
 
@@ -389,8 +391,8 @@ function showPairs() {
   );
   app.append(
     h(`<div class="list">
-      <div class="row">書き出す形<div class="seg" id="layout">${(Object.keys(LAYOUT) as Layout[])
-        .map((k) => `<button data-l="${k}" class="${layout === k ? 'on' : ''}">${k === 'lr' ? '左右' : '上下'}</button>`)
+      <div class="row">並び（全部まとめて）<div class="seg" id="layout">${(Object.keys(LAYOUT) as Layout[])
+        .map((k) => `<button data-l="${k}" class="${pairs.length && pairs.every((p) => p.layout === k) ? 'on' : ''}">${k === 'lr' ? '左右' : '上下'}</button>`)
         .join('')}</div></div>
       <div class="row">目元ぼかし<label class="switch"><input type="checkbox" id="blur" ${blurOn ? 'checked' : ''}><span></span></label></div>
       <div class="row col"><div>色合わせ（暗い方を明るい方へ） <span class="note" id="vColor"></span></div>
@@ -412,7 +414,10 @@ function showPairs() {
           <select class="anglesel" aria-label="方向">${ANGLES.map(
             (g) => `<option value="${g}" ${g === p.angle ? 'selected' : ''}>${ANGLE_LABEL[g]}</option>`,
           ).join('')}</select></label>
-          <span class="note">${diffNote(p)}</span></div>
+          <div class="seg pairlayout" aria-label="並び">${(Object.keys(LAYOUT) as Layout[])
+            .map((k) => `<button data-pl="${k}" class="${p.layout === k ? 'on' : ''}">${k === 'lr' ? '左右' : '上下'}</button>`)
+            .join('')}</div></div>
+        <div class="row sub"><span class="note">${LAYOUT[p.layout].label}・${diffNote(p)}</span></div>
         <div class="preview"></div>
         <button class="cmp" data-act="c">押している間、色補正なしで表示</button>
         <div class="btns3">
@@ -420,12 +425,12 @@ function showPairs() {
           <button class="btn ghost" data-act="a">術後を変える</button>
           <button class="btn ghost" data-act="e">位置・ぼかし</button></div></div>`);
       const prev = $('.preview', card);
-      prev.append(renderPair(p, layout, opts(), 0.4));
+      prev.append(renderPair(p, p.layout, opts(), 0.4));
       const cmp = $<HTMLButtonElement>('.cmp', card);
       let raw: HTMLCanvasElement | null = null;
       const showRaw = (on: boolean) => {
-        if (on) raw ??= renderPair(p, layout, { ...opts(), colorMatch: 0 }, 0.4);
-        prev.replaceChildren(on ? raw! : renderPair(p, layout, opts(), 0.4));
+        if (on) raw ??= renderPair(p, p.layout, { ...opts(), colorMatch: 0 }, 0.4);
+        prev.replaceChildren(on ? raw! : renderPair(p, p.layout, opts(), 0.4));
         cmp.classList.toggle('on', on);
       };
       cmp.onpointerdown = (e) => {
@@ -434,6 +439,14 @@ function showPairs() {
       };
       cmp.onpointerup = cmp.onpointerleave = cmp.onpointercancel = () => cmp.classList.contains('on') && showRaw(false);
       $<HTMLInputElement>('input', card).onchange = (e) => (p.use = (e.target as HTMLInputElement).checked);
+      // 並び（左右／上下）をこのペアだけ変える
+      card.querySelectorAll<HTMLButtonElement>('button[data-pl]').forEach((b) => {
+        b.onclick = () => {
+          p.layout = b.dataset.pl as Layout;
+          layout = p.layout;
+          showPairs();
+        };
+      });
       // 方向の付け替え（配置のルール・書き出しのファイル名も変わる）
       $<HTMLSelectElement>('.anglesel', card).onchange = (e) => {
         p.angle = (e.target as HTMLSelectElement).value as Angle;
@@ -485,6 +498,7 @@ function showPairs() {
   $('#layout').querySelectorAll('button').forEach((b) => {
     b.onclick = () => {
       layout = b.dataset.l as Layout;
+      for (const p of pairs) p.layout = layout;
       showPairs();
     };
   });
@@ -548,7 +562,7 @@ function showEditor(index: number) {
   const p = pairs[index];
   openEditor(app, {
     pair: p,
-    layout,
+    layout: p.layout,
     blurOn,
     colorMatch: settings.colorMatch,
     blurSize: settings.blurSize,
@@ -590,13 +604,13 @@ async function exportPairs(singles: boolean) {
         s.full = await loadPhoto(s.fetchFull ? await s.fetchFull() : s.file, 3200);
       }
       $('#msg', ov).textContent = '高画質で書き出し中…';
-      const name = `${stamp}_${p.angle}_${layout}`;
+      const name = `${stamp}_${p.angle}_${p.layout}`;
       const o = opts();
       if (singles) {
-        const r = renderSingles(p, layout, o);
+        const r = renderSingles(p, p.layout, o);
         files.push(await toFile(r.before, `${name}_before.jpg`), await toFile(r.after, `${name}_after.jpg`));
       } else {
-        files.push(await toFile(renderPair(p, layout, o), `${name}.jpg`));
+        files.push(await toFile(renderPair(p, p.layout, o), `${name}.jpg`));
       }
     }
   } catch (e) {
