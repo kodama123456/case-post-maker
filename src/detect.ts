@@ -20,6 +20,26 @@ export interface Ellipse {
   ry: number;
 }
 
+export interface SkinStats {
+  L: number; a: number; b: number;
+  sL: number; sa: number; sb: number;
+  n: number;
+}
+
+/** sRGB(0〜255) → Lab */
+const LIN = new Float32Array(256).map((_, v) => {
+  const c = v / 255;
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+});
+const fLab = (t: number) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+export function rgbToLab(r: number, g: number, b: number): [number, number, number] {
+  const R = LIN[r], G = LIN[g], B = LIN[b];
+  const x = fLab((0.4124 * R + 0.3576 * G + 0.1805 * B) / 0.95047);
+  const y = fLab(0.2126 * R + 0.7152 * G + 0.0722 * B);
+  const z = fLab((0.0193 * R + 0.1192 * G + 0.9505 * B) / 1.08883);
+  return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
+}
+
 export interface Analysis {
   /** 元写真（縮小済み）のサイズ */
   w: number;
@@ -48,8 +68,14 @@ export interface Analysis {
   poseSource: 'matrix' | 'keypoints' | 'none';
   /** 顔の枠（元写真の座標） */
   box: { x: number; y: number; w: number; h: number };
-  /** 肌の平均色（0〜255）。色合わせの基準 */
-  skin: { r: number; g: number; b: number; l: number; n: number };
+  /** 頭の横幅（目の高さまでの人物領域の幅、元写真の座標）。枠からはみ出さないための目安 */
+  headW: number;
+  /** 顔ランドマーク 478点（x0,y0,x1,y1,…、元写真の座標）。取れなければ null */
+  lm: Float32Array | null;
+  /** 顔検出の6点（右目・左目・鼻先・口・右耳・左耳、元写真の座標） */
+  kp: { x: number; y: number }[];
+  /** 肌の色（Lab の平均と標準偏差）。色合わせの基準 */
+  skin: SkinStats;
 }
 
 let tasks: {
@@ -240,39 +266,39 @@ export function analyze(src: HTMLCanvasElement): Analysis {
       eyes.push({
         cx: ((ex0 + ex1) / 2) * up,
         cy: ((ey0 + ey1) / 2) * up,
-        rx: w * 0.85 * up,
-        ry: Math.max(ey1 - ey0, w * 0.45) * 1.3 * up,
+        rx: w * 0.8 * up,
+        ry: w * 0.72 * up,
       });
     }
   } else if (fd && fd.keypoints.length >= 2) {
     // 横顔などで目の輪郭が取れない → 顔検出の目の点からおおよその位置（要確認）
     const ex = ((fd.keypoints[0].x + fd.keypoints[1].x) / 2) * aw;
     const ey = ((fd.keypoints[0].y + fd.keypoints[1].y) / 2) * ah - fh * 0.04;
-    eyes.push({ cx: ex * up, cy: ey * up, rx: fw * 0.17 * up, ry: fw * 0.1 * up });
+    eyes.push({ cx: ex * up, cy: ey * up, rx: fw * 0.16 * up, ry: fw * 0.14 * up });
     needsCheck = true;
   } else {
     needsCheck = true;
   }
 
-  // 顔の向き
+  // 顔の向き（姿勢行列から）。テスト写真: 正面 0°前後、斜め ±31〜35°、横顔 ±68°（取れない横顔は顔検出の点で推定）
   let yaw = 0, pitch = 0;
   let poseSource: Analysis['poseSource'] = 'none';
   if (fl && mtx && mtx.length >= 16) {
-    // 列優先の 4x4。R[行][列] = m[列*4+行]
     const R = (r: number, c: number) => mtx[c * 4 + r];
     yaw = (Math.asin(Math.max(-1, Math.min(1, -R(2, 0)))) * 180) / Math.PI;
     pitch = (Math.atan2(R(2, 1), R(2, 2)) * 180) / Math.PI;
     poseSource = 'matrix';
-  } else if (fd && fd.keypoints.length >= 3) {
-    // 横顔など: 鼻先が顔の枠の中心からどれだけずれているかで推定（大まかな値）
+  } else if (fd && fd.keypoints.length >= 6) {
+    // 顔ランドマークが取れない（ほぼ真横）: 鼻先が顔の枠の中心からどれだけずれているか
     const nose = fd.keypoints[2].x * aw;
     const off = (nose - (fx + fw / 2)) / (fw / 2);
-    yaw = Math.max(-90, Math.min(90, off * 90));
+    yaw = Math.sign(off) * Math.max(60, Math.min(90, Math.abs(off) * 120));
     poseSource = 'keypoints';
   }
 
-  // 肌の平均色: 顔の枠の中央下寄り（頬〜鼻）で、人物領域内の肌らしい画素
-  let sr = 0, sg = 0, sb = 0, sn = 0;
+  // 肌の色: 顔の枠の中央下寄り（頬〜鼻）で、人物領域内の肌らしい画素の Lab 統計
+  const acc6 = [0, 0, 0, 0, 0, 0];
+  let sn = 0;
   const bx0 = Math.max(0, Math.floor(fx + fw * 0.2)), bx1 = Math.min(aw, Math.ceil(fx + fw * 0.8));
   const by0 = Math.max(0, Math.floor(fy + fh * 0.4)), by1 = Math.min(ah, Math.ceil(fy + fh * 0.85));
   for (let y = by0; y < by1; y++) {
@@ -282,12 +308,15 @@ export function analyze(src: HTMLCanvasElement): Analysis {
       const r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2];
       const l = 0.299 * r + 0.587 * g + 0.114 * b;
       if (l < 45 || l > 245 || r < b) continue;
-      sr += r; sg += g; sb += b; sn++;
+      const [L, A, B] = rgbToLab(r, g, b);
+      acc6[0] += L; acc6[1] += A; acc6[2] += B;
+      acc6[3] += L * L; acc6[4] += A * A; acc6[5] += B * B;
+      sn++;
     }
   }
-  const skin = sn
-    ? { r: sr / sn, g: sg / sn, b: sb / sn, l: (0.299 * sr + 0.587 * sg + 0.114 * sb) / sn, n: sn }
-    : { r: 0, g: 0, b: 0, l: 0, n: 0 };
+  const mean = (k: number) => (sn ? acc6[k] / sn : 0);
+  const sd = (k: number) => (sn ? Math.sqrt(Math.max(1e-6, acc6[k + 3] / sn - mean(k) ** 2)) : 1);
+  const skin: SkinStats = { L: mean(0), a: mean(1), b: mean(2), sL: sd(0), sa: sd(1), sb: sd(2), n: sn };
 
   return {
     w: W,
@@ -307,6 +336,9 @@ export function analyze(src: HTMLCanvasElement): Analysis {
     pitch,
     poseSource,
     box: { x: fx * up, y: fy * up, w: fw * up, h: fh * up },
+    headW: (maxX >= 0 ? maxX - minX : fw * 1.3) * up,
+    lm: fl ? Float32Array.from(fl.flatMap((q) => [q.x * aw * up, q.y * ah * up])) : null,
+    kp: fd ? fd.keypoints.map((q) => ({ x: q.x * aw * up, y: q.y * ah * up })) : [],
     skin,
   };
 }

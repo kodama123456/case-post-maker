@@ -101,3 +101,10 @@ textarea { width: 100%; resize: vertical; }
 .pick span { display: block; padding: 4px; }
 .promptbox { background: var(--card); border-radius: 12px; padding: 12px 14px; white-space: pre-wrap; font-size: 14px; line-height: 1.6; margin: 8px 0; }
 a.btn { text-align: center; text-decoration: none; }
+.cmp { display: block; width: 100%; border: 0; background: var(--bg); color: var(--accent); font-size: 13px; padding: 10px; user-select: none; -webkit-user-select: none; touch-action: none; }
+.cmp.on { background: var(--warn); color: #000; }
+
+/* Dropbox の患者一覧 */
+.dbxrow { width: 100%; background: none; border: 0; color: inherit; text-align: left; font: inherit; gap: 8px; }
+.dbxrow .sub { color: var(--sub); font-size: 13px; }
+.row select { max-width: 60%; }

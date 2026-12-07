@@ -4,12 +4,15 @@ import { ANGLES, ANGLE_LABEL, classify, makePairs, type Angle, type Shot } from 
 import {
   LAYOUT,
   cellSize,
-  colorGains,
+  colorPlan,
   newSide,
   renderPair,
   renderSide,
   renderSingles,
-  transformOf,
+  sideMatrix,
+  apply,
+  scaleOf,
+  invDelta,
   NO_ADJUST,
   type Layout,
   type Options,
@@ -18,6 +21,7 @@ import {
 } from './render';
 import { PROGRESS_OPTIONS, afterLabel, buildPrompt, progressText, type Progress, type PromptInput } from './prompt';
 import { loadSettings, saveSettings } from './settings';
+import * as dbx from './dropbox';
 
 const BASE = import.meta.env.BASE_URL;
 const app = document.getElementById('app')!;
@@ -54,7 +58,7 @@ const modelsReady = loadModels(BASE)
     if (screen === 'home') showHome();
   });
 
-let screen: 'home' | 'pairs' | 'edit' | 'prompt' = 'home';
+let screen: 'home' | 'pairs' | 'edit' | 'prompt' | 'dropbox' = 'home';
 
 // ---------- 共通 ----------
 const h = (html: string) => {
@@ -181,6 +185,7 @@ function showHome() {
       <div class="side r"><button class="link ${before.length || after.length ? '' : 'hidden'}" id="reset">やり直す</button></div></div>`),
   );
   if (status) app.append(h(`<p class="note">${status}</p>`));
+  app.append(h(`<button class="btn ghost" id="fromDropbox" ${loading ? 'disabled' : ''}>Dropbox から患者を選ぶ</button>`));
   const box = (side: 'before' | 'after', title: string, list: Shot[]) => {
     const busy = loading?.side === side;
     const el = h(`<div class="list"><div class="row"><b>${title}</b>
@@ -228,6 +233,138 @@ function showHome() {
     showPairs();
   };
   $('#toPrompt').onclick = showPrompt;
+  $('#fromDropbox').onclick = () => showDropbox();
+}
+
+// ---------- Dropbox から読み込む ----------
+let dbxQuery = '';
+
+function showDropbox(error = '') {
+  screen = 'dropbox';
+  app.replaceChildren(
+    h(`<div class="bar"><div class="side"><button class="link" id="back">‹ 戻る</button></div><div class="title">Dropbox</div>
+      <div class="side r"><button class="link ${dbx.isLoggedIn() ? '' : 'hidden'}" id="logout">ログアウト</button></div></div>`),
+  );
+  if (error) app.append(h(`<p class="note">⚠️ ${esc(error)}</p>`));
+  $('#back').onclick = showHome;
+  $('#logout').onclick = () => {
+    if (!confirm('この端末の Dropbox ログインを解除しますか？')) return;
+    dbx.logout();
+    showDropbox();
+  };
+  if (!dbx.isLoggedIn()) {
+    app.append(h(`<p class="note">症例写真フォルダ（/症例写真/守屋・/症例写真/鉄）から、術前・術後の写真をまとめて読み込みます。最初に一度だけ Dropbox へのログインが必要です。</p>`));
+    app.append(h(`<button class="btn" id="login">Dropbox にログイン</button>`));
+    $('#login').onclick = () => dbx.login().catch((e) => showDropbox(String(e.message ?? e)));
+    return;
+  }
+  app.append(h(`<div class="list"><div class="row col"><div>カルテ番号 または 名前（カナ）</div>
+    <input id="q" inputmode="search" enterkeyhint="search" autocomplete="off" value="${esc(dbxQuery)}" placeholder="23047 / イガラシ"></div></div>`));
+  const results = h(`<div></div>`);
+  app.append(results);
+  const q = $<HTMLInputElement>('#q');
+  let patients: dbx.Patient[] | null = null;
+  const render = () => {
+    if (!patients) return;
+    const hits = dbx.searchPatients(patients, dbxQuery);
+    results.replaceChildren();
+    if (!dbxQuery.trim()) return results.append(h(`<p class="note">${patients.length} 人の症例フォルダがあります。</p>`));
+    if (!hits.length) return results.append(h(`<p class="note">見つかりません。</p>`));
+    const list = h(`<div class="list"></div>`);
+    for (const p of hits.slice(0, 30)) {
+      const row = h(`<button class="row dbxrow"><div><b>${esc(p.kana)}</b>　${p.karte}<span class="sub">（${esc(p.doctor)}${p.fullFace ? '・全顔' : ''}）</span>
+        <div class="sub">${esc(p.procedures || '—')}</div></div><span>›</span></button>`);
+      row.onclick = () => showPatient(p);
+      list.append(row);
+    }
+    results.append(list);
+  };
+  q.oninput = () => {
+    dbxQuery = q.value;
+    render();
+  };
+  results.append(h(`<p class="note">症例フォルダを読み込み中…</p>`));
+  dbx
+    .allPatients()
+    .then((list) => {
+      patients = list;
+      if (screen === 'dropbox') render();
+    })
+    .catch((e) => screen === 'dropbox' && showDropbox(String(e.message ?? e)));
+  if (!dbxQuery) q.focus();
+}
+
+async function showPatient(p: dbx.Patient) {
+  app.replaceChildren(
+    h(`<div class="bar"><div class="side"><button class="link" id="back">‹ 検索</button></div><div class="title">${esc(p.kana)}</div><div class="side r"></div></div>`),
+    h(`<p class="note">${p.karte}（${esc(p.doctor)}）${esc(p.procedures)}</p>`),
+    h(`<p class="note" id="st">フォルダを確認中…</p>`),
+  );
+  $('#back').onclick = () => showDropbox();
+  let list: dbx.Session[];
+  try {
+    list = await dbx.sessions(p);
+  } catch (e) {
+    $('#st').textContent = '⚠️ ' + String((e as Error).message ?? e);
+    return;
+  }
+  if (!list.length) {
+    $('#st').textContent = '写真がありません。';
+    return;
+  }
+  $('#st').remove();
+  let bi = Math.max(0, list.findIndex(dbx.isBefore));
+  let ai = list.length - 1 === bi ? -1 : list.length - 1;
+  const opt = (sel: number) =>
+    list.map((s, i) => `<option value="${i}" ${i === sel ? 'selected' : ''}>${esc(s.name)}（${s.files.length}枚）</option>`).join('');
+  app.append(
+    h(`<div class="list">
+    <div class="row">① 術前<select id="sb">${opt(bi)}</select></div>
+    <div class="row">② 術後<select id="sa"><option value="-1" ${ai < 0 ? 'selected' : ''}>読み込まない</option>${opt(ai)}</select></div></div>`),
+  );
+  const go = h(`<button class="btn" id="load"></button>`);
+  app.append(go, h(`<p class="note">今選んでいる写真は外して、ここで選んだ写真に入れ替えます。術式・経過・全顔も依頼文に反映します。</p>`));
+  const label = () => (go.textContent = `読み込む（術前 ${list[bi].files.length}枚${ai >= 0 ? `・術後 ${list[ai].files.length}枚` : ''}）`);
+  label();
+  $<HTMLSelectElement>('#sb').onchange = (e) => ((bi = +(e.target as HTMLSelectElement).value), label());
+  $<HTMLSelectElement>('#sa').onchange = (e) => ((ai = +(e.target as HTMLSelectElement).value), label());
+  go.onclick = () => loadFromDropbox(p, list[bi], ai >= 0 ? list[ai] : null);
+}
+
+async function loadFromDropbox(p: dbx.Patient, b: dbx.Session, a: dbx.Session | null) {
+  const all = [...b.files, ...(a?.files ?? [])];
+  const ov = h(`<div class="overlay"><div class="box"><p id="msg">Dropbox からダウンロード中… 0 / ${all.length} 枚</p></div></div>`);
+  document.body.append(ov);
+  const got: File[] = new Array(all.length);
+  let done = 0;
+  try {
+    for (let i = 0; i < all.length; i += 4) {
+      await Promise.all(
+        all.slice(i, i + 4).map(async (e, k) => {
+          got[i + k] = await dbx.download(e.path);
+          $('#msg', ov).textContent = `Dropbox からダウンロード中… ${++done} / ${all.length} 枚`;
+        }),
+      );
+    }
+  } catch (e) {
+    ov.remove();
+    alert(String((e as Error).message ?? e));
+    return;
+  }
+  ov.remove();
+  before.length = 0;
+  after.length = 0;
+  pairs = [];
+  prompt.procedures = p.procedures;
+  prompt.scope = p.fullFace ? '全顔モニター' : '部分モニター';
+  const pr = a && PROGRESS_OPTIONS.find((o) => o.value.toLowerCase() === a.name.toLowerCase().replace(/\s/g, ''));
+  if (pr) {
+    progress = pr.value;
+    prompt.progress = progressText(progress);
+  }
+  showHome();
+  await addFiles('before', got.slice(0, b.files.length));
+  if (a) await addFiles('after', got.slice(b.files.length));
 }
 
 function buildPairs() {
@@ -270,15 +407,30 @@ function showPairs() {
         <div class="row"><label class="check"><input type="checkbox" ${p.use ? 'checked' : ''}> <b>${ANGLE_LABEL[p.angle]}</b></label>
           <span class="note">${diffNote(p)}</span></div>
         <div class="preview"></div>
+        <button class="cmp" data-act="c">押している間、色補正なしで表示</button>
         <div class="btns3">
           <button class="btn ghost" data-act="b">術前を変える</button>
           <button class="btn ghost" data-act="a">術後を変える</button>
           <button class="btn ghost" data-act="e">位置・ぼかし</button></div></div>`);
-      $('.preview', card).append(renderPair(p, layout, opts(), 0.4));
+      const prev = $('.preview', card);
+      prev.append(renderPair(p, layout, opts(), 0.4));
+      const cmp = $<HTMLButtonElement>('.cmp', card);
+      let raw: HTMLCanvasElement | null = null;
+      const showRaw = (on: boolean) => {
+        if (on) raw ??= renderPair(p, layout, { ...opts(), colorMatch: 0 }, 0.4);
+        prev.replaceChildren(on ? raw! : renderPair(p, layout, opts(), 0.4));
+        cmp.classList.toggle('on', on);
+      };
+      cmp.onpointerdown = (e) => {
+        e.preventDefault();
+        showRaw(true);
+      };
+      cmp.onpointerup = cmp.onpointerleave = cmp.onpointercancel = () => cmp.classList.contains('on') && showRaw(false);
       $<HTMLInputElement>('input', card).onchange = (e) => (p.use = (e.target as HTMLInputElement).checked);
       card.querySelectorAll<HTMLButtonElement>('button[data-act]').forEach((b) => {
         b.onclick = () => {
           const act = b.dataset.act;
+          if (act === 'c') return;
           if (act === 'e') showEditor(i);
           else chooseShot(p, act === 'b' ? 'before' : 'after', drawList);
         };
@@ -351,9 +503,9 @@ function showPairs() {
 
 function diffNote(p: PairState) {
   const d = Math.abs(p.before.shot.a.yaw - p.after.shot.a.yaw) + Math.abs(p.before.shot.a.pitch - p.after.shot.a.pitch);
-  const g = colorGains(p.before.shot.a, p.after.shot.a, 1);
-  const side = g.before.some((v) => v !== 1) ? '術前' : g.after.some((v) => v !== 1) ? '術後' : '';
-  return `向きの差 ${d.toFixed(0)}°${side ? `・${side}を明るく補正` : ''}`;
+  const g = colorPlan(p.before.shot.a, p.after.shot.a, 1);
+  const side = g.darker === 'before' ? '術前' : g.darker === 'after' ? '術後' : '';
+  return `向きの差 ${d.toFixed(0)}°${side ? `・${side}の肌を明るさ差 ${g.dL.toFixed(0)} 分補正` : ''}`;
 }
 
 /** 同じ角度の候補から選び直す */
@@ -410,31 +562,43 @@ function showEditor(index: number) {
   svg.setAttribute('viewBox', `0 0 ${CW} ${CH}`);
   stage.append(cv, svg);
   app.append(stage);
-  app.append(h(`<p class="note">1本指でドラッグ → 移動、2本指でピンチ → 拡大・縮小。ぼかし（点線）はタップで選んでから動かせます。</p>`));
+  app.append(h(`<p class="note">術後は顔の特徴点で術前に自動で重ねています。術前を動かすと術後も一緒に動きます。<br>
+    1本指でドラッグ → 移動、2本指でピンチ → 拡大・縮小。ぼかし（点線）はタップで選んでから動かせます。</p>`));
   app.append(
     h(`<div class="btns">
       <button class="btn ghost" id="add">＋ ぼかしを追加</button>
       <button class="btn ghost" id="del" disabled>選んだぼかしを削除</button>
       <button class="btn ghost" id="auto">自動配置に戻す</button>
-      <button class="btn ghost" id="copyAdj">もう一方に同じ調整</button></div>`),
+      <button class="btn ghost" id="onion">重ねて確認</button></div>`),
   );
 
   const ctx = cv.getContext('2d')!;
   let raf = 0;
   const side = () => work[which];
-  const tf = () => transformOf(side().shot.a, p.angle, layout, side().adj[layout], CW, CH);
+  const wp = () => ({ angle: p.angle, before: work.before, after: work.after });
+  const tf = () => sideMatrix(wp(), which, layout, CW, CH);
+  let onion = false;
   const draw = () => {
     raf = 0;
-    const g = colorGains(work.before.shot.a, work.after.shot.a, settings.colorMatch);
+    const g = colorPlan(work.before.shot.a, work.after.shot.a, settings.colorMatch);
     const o = { ...opts(), labels: false };
-    ctx.drawImage(renderSide(side(), p.angle, layout, CW, CH, which === 'before' ? g.before : g.after, o, ''), 0, 0);
-    const { s, tx, ty } = tf();
+    const other = which === 'before' ? 'after' : 'before';
+    ctx.globalAlpha = 1;
+    ctx.drawImage(renderSide(side(), tf(), CW, CH, which === 'before' ? g.before : g.after, o, '', layout), 0, 0);
+    if (onion) {
+      ctx.globalAlpha = 0.5;
+      ctx.drawImage(renderSide(work[other], sideMatrix(wp(), other, layout, CW, CH), CW, CH, g[other], { ...o, blurOn: false }, '', layout), 0, 0);
+      ctx.globalAlpha = 1;
+    }
+    const M = tf();
+    const s = scaleOf(M);
     svg.innerHTML = blurOn
       ? side()
           .blurs.map((e, i) => {
             const rx = e.rx * s * settings.blurSize;
             const ry = e.ry * s * settings.blurSize;
-            return `<ellipse cx="${e.cx * s + tx}" cy="${e.cy * s + ty}" rx="${rx}" ry="${ry}" fill="none"
+            const c = apply(M, e.cx, e.cy);
+            return `<ellipse cx="${c.x}" cy="${c.y}" rx="${rx}" ry="${ry}" fill="none"
               stroke="${i === selected ? '#ff9f0a' : '#0a84ff'}" stroke-width="${i === selected ? 4 : 2.5}" stroke-dasharray="8 6"/>`;
           })
           .join('')
@@ -452,14 +616,16 @@ function showEditor(index: number) {
   };
   const hit = (pt: { x: number; y: number }) => {
     if (!blurOn) return -1;
-    const { s, tx, ty } = tf();
+    const M = tf();
+    const s = scaleOf(M);
     const bl = side().blurs;
     for (let i = bl.length - 1; i >= 0; i--) {
       const e = bl[i];
       const rx = Math.max(24, e.rx * s * settings.blurSize);
       const ry = Math.max(24, e.ry * s * settings.blurSize);
-      const dx = (pt.x - (e.cx * s + tx)) / rx;
-      const dy = (pt.y - (e.cy * s + ty)) / ry;
+      const c = apply(M, e.cx, e.cy);
+      const dx = (pt.x - c.x) / rx;
+      const dy = (pt.y - c.y) / ry;
       if (dx * dx + dy * dy <= 1) return i;
     }
     return -1;
@@ -506,9 +672,9 @@ function showEditor(index: number) {
     const dy = pt.y - prev.y;
     if (Math.abs(dx) + Math.abs(dy) > 0.5) moved = true;
     if (downHit >= 0) {
-      const { s } = tf();
-      side().blurs[downHit].cx += dx / s;
-      side().blurs[downHit].cy += dy / s;
+      const d = invDelta(tf(), dx, dy);
+      side().blurs[downHit].cx += d.x;
+      side().blurs[downHit].cy += d.y;
     } else {
       adj.dx += dx / CW;
       adj.dy += dy / CH;
@@ -536,8 +702,15 @@ function showEditor(index: number) {
     };
   });
   $('#add').onclick = () => {
-    const { s, tx, ty } = tf();
-    const e: Ellipse = { cx: (CW / 2 - tx) / s, cy: (CH * 0.4 - ty) / s, rx: side().shot.a.faceW * 0.17, ry: side().shot.a.faceW * 0.1 };
+    const M = tf();
+    const det = M[0] * M[3] - M[1] * M[2];
+    const qx = CW / 2 - M[4], qy = CH * 0.4 - M[5];
+    const e: Ellipse = {
+      cx: (M[3] * qx - M[2] * qy) / det,
+      cy: (-M[1] * qx + M[0] * qy) / det,
+      rx: side().shot.a.faceW * 0.16,
+      ry: side().shot.a.faceW * 0.14,
+    };
     side().blurs.push(e);
     blurOn = true;
     selected = side().blurs.length - 1;
@@ -555,9 +728,10 @@ function showEditor(index: number) {
     selected = -1;
     redraw();
   };
-  $('#copyAdj').onclick = () => {
-    const other = which === 'before' ? work.after : work.before;
-    other.adj[layout] = { ...side().adj[layout] };
+  $('#onion').onclick = () => {
+    onion = !onion;
+    $('#onion').textContent = onion ? '重ねるのをやめる' : '重ねて確認';
+    redraw();
   };
   $('#cancel').onclick = showPairs;
   $('#done').onclick = () => {
@@ -709,7 +883,11 @@ function showPrompt() {
   $('#back').onclick = () => (from === 'pairs' ? showPairs() : showHome());
 }
 
-showHome();
+// Dropbox のログインから戻ってきたとき
+dbx
+  .handleRedirect()
+  .then((back) => (back ? showDropbox() : showHome()))
+  .catch((e) => showDropbox(String(e.message ?? e)));
 
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   navigator.serviceWorker.register(BASE + 'sw.js').catch(console.error);

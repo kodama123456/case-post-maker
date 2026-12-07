@@ -68,25 +68,41 @@ export interface Pair {
   afterCands: Shot[];
 }
 
-/** 角度ごとに、向きが一番近い術前・術後の組み合わせを選ぶ */
+/** 同じ側（左向き／右向き）か、正面・あおりのどちらか */
+function group(a: Angle) {
+  if (a === 'front' || a === 'aori') return a;
+  return a.endsWith('L') ? 'L' : 'R';
+}
+
+/**
+ * 角度ごとにペアを作る。
+ * 術後の写真の角度を基準に、術前は「同じ側」の写真の中から向き（yaw・pitch）が一番近いものを選ぶ。
+ * 術前の分類（斜めか横か）が多少ずれていても、向きが近い写真同士で組み合わさる。
+ * 同じ術前写真を2つの角度で使い回さない（ほかに候補がない場合を除く）。
+ */
 export function makePairs(before: Shot[], after: Shot[]): Pair[] {
-  const pairs: Pair[] = [];
-  for (const angle of ANGLES) {
-    const bs = before.filter((s) => s.angle === angle);
-    const as = after.filter((s) => s.angle === angle);
-    if (!bs.length || !as.length) continue;
-    let best: [Shot, Shot] = [bs[0], as[0]];
-    let bestD = Infinity;
-    for (const b of bs) {
-      for (const x of as) {
-        const d = poseDistance(b, x);
-        if (d < bestD) {
-          bestD = d;
-          best = [b, x];
-        }
-      }
+  type Opt = { angle: Angle; b: Shot; a: Shot; d: number };
+  const opts: Opt[] = [];
+  for (const a of after) {
+    for (const b of before) {
+      if (group(b.angle) !== group(a.angle)) continue;
+      opts.push({ angle: a.angle, b, a, d: poseDistance(b, a) });
     }
-    pairs.push({ angle, before: best[0], after: best[1], beforeCands: bs, afterCands: as });
   }
-  return pairs;
+  opts.sort((x, y) => x.d - y.d);
+  const chosen = new Map<Angle, Opt>();
+  const usedB = new Set<Shot>();
+  for (const o of opts) if (!chosen.has(o.angle) && !usedB.has(o.b)) (chosen.set(o.angle, o), usedB.add(o.b));
+  for (const o of opts) if (!chosen.has(o.angle)) chosen.set(o.angle, o);
+  return ANGLES.filter((g) => chosen.has(g)).map((g) => {
+    const o = chosen.get(g)!;
+    const side = group(g);
+    return {
+      angle: g,
+      before: o.b,
+      after: o.a,
+      beforeCands: before.filter((s) => group(s.angle) === side).sort((x, y) => poseDistance(x, o.a) - poseDistance(y, o.a)),
+      afterCands: after.filter((s) => s.angle === g),
+    };
+  });
 }
