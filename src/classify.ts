@@ -45,7 +45,10 @@ export function classify(a: Analysis): Angle {
 export interface Shot {
   id: string;
   name: string;
+  /** 解析・プレビューに使った画像（Dropbox からは縮小版） */
   file: File;
+  /** 書き出し用に元サイズを取ってくる（Dropbox のみ。なければ file を使う） */
+  fetchFull?: () => Promise<File>;
   /** 解析・プレビュー用の縮小画像（長辺 1600px）。解析の座標はこの画像が基準 */
   photo: HTMLCanvasElement;
   /** 書き出し用の高解像度画像（選ばれたペアだけ読み込む） */

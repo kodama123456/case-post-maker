@@ -2,7 +2,10 @@
 // 症例写真: /症例写真/<医師>/[【全顔】]院_<カルテ番号>_<カナ>_<術式>/{Before,2w,1M,…}/*.JPG
 import { DROPBOX_APP_KEY } from './dropbox-key';
 
-const KEY = 'case-post-maker-dropbox-v1';
+// v2: ログイン時に読み取り権限だけを求めるようにした（v1 のログインは無効にして、ログインし直してもらう）
+const KEY = 'case-post-maker-dropbox-v2';
+/** このアプリが求める権限（読み取りのみ。Dropbox 上の写真を変更・削除できない） */
+const SCOPES = 'account_info.read files.metadata.read files.content.read';
 const VERIFIER = 'case-post-maker-dropbox-verifier';
 export const DOCTOR_DIRS = ['/症例写真/守屋', '/症例写真/鉄'];
 const IMG = /\.(jpe?g|heic|png)$/i;
@@ -54,6 +57,7 @@ export async function login() {
     code_challenge: challenge,
     code_challenge_method: 'S256',
     token_access_type: 'offline',
+    scope: SCOPES,
     redirect_uri: redirectUri(),
   });
   location.href = 'https://www.dropbox.com/oauth2/authorize?' + q;
@@ -155,6 +159,35 @@ export async function download(path: string): Promise<File> {
   const ext = name.split('.').pop()!.toLowerCase();
   const type = ext === 'png' ? 'image/png' : ext === 'heic' ? 'image/heic' : 'image/jpeg';
   return new File([await r.blob()], name, { type });
+}
+
+/**
+ * 縮小版（長辺 2048px 以内の JPEG）をまとめて取得する。角度の分類・プレビューはこれで十分。
+ * 縮小版が作れないファイル（20MB 超など）は null を返す（呼び出し側で元サイズを取得する）。
+ */
+export async function thumbnails(paths: string[], onProgress?: (done: number) => void): Promise<(File | null)[]> {
+  const out: (File | null)[] = [];
+  for (let i = 0; i < paths.length; i += 25) {
+    const chunk = paths.slice(i, i + 25);
+    const r = await fetch('https://content.dropboxapi.com/2/files/get_thumbnail_batch', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${await token()}`, 'Content-Type': 'application/json', ...(await pathRoot()) },
+      body: JSON.stringify({
+        entries: chunk.map((path) => ({ path, format: 'jpeg', size: 'w2048h1536', mode: 'bestfit' })),
+      }),
+    });
+    if (!r.ok) throw new Error(`縮小版の取得に失敗（${r.status}）: ${(await r.text()).slice(0, 120)}`);
+    const j = await r.json();
+    j.entries.forEach((e: { '.tag': string; thumbnail?: string }, k: number) => {
+      if (e['.tag'] !== 'success' || !e.thumbnail) return out.push(null);
+      const bin = atob(e.thumbnail);
+      const buf = new Uint8Array(bin.length);
+      for (let x = 0; x < bin.length; x++) buf[x] = bin.charCodeAt(x);
+      out.push(new File([buf], chunk[k].split('/').pop()!, { type: 'image/jpeg' }));
+    });
+    onProgress?.(out.length);
+  }
+  return out;
 }
 
 // ---------- 患者フォルダ ----------

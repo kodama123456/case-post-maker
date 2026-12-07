@@ -15,14 +15,15 @@
 
 ## Dropbox 連携
 - `/症例写真/守屋` と `/症例写真/鉄` の `[【全顔】]院_カルテ番号_カナ_術式/{Before,2w,1M,…}` を読む（`src/dropbox.ts`）。術式・全顔・経過は依頼文にも反映
-- Dropbox アプリ「monitor-ph」（チームアカウント）に PKCE でログイン。App key は `src/dropbox-key.ts`（公開IDのみ。secret は使わない）、refresh token は各端末の localStorage
+- Dropbox アプリ「monitor-ph」（チームアカウント）に PKCE でログイン。求める権限は読み取りのみ（account_info.read / files.metadata.read / files.content.read）。App key は `src/dropbox-key.ts`（公開IDのみ。secret は使わない）、refresh token は各端末の localStorage
+- 角度の分類・プレビューは Dropbox の縮小版（長辺 2048px 以内）で行い、元サイズは書き出すペアの分だけダウンロードする
 - アプリ設定の OAuth 2 → Redirect URIs に、公開URL と `http://localhost:5173/` を登録しておくこと
 - 同じ Dropbox アプリを Mac の自動処理（TikTokモニターの `0_モニター管理自動化/mac/dbx.py`）でも使っている
 
 ## 開発
 ```bash
 npm install
-npx vite --port 5174   # 開発サーバー
+npx vite --port 5173   # 開発サーバー（Dropbox の Redirect URI に登録済みのポート）
 npm run build          # 本番ビルド（dist/）
 ```
 開発中はブラウザのコンソールから `__cp.load('before', [url…])` でテスト写真を読み込める（`testdata/` は Git 管理外）。

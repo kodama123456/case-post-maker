@@ -133,18 +133,18 @@ function pickFiles(): Promise<File[]> {
 }
 
 let seq = 0;
-async function addFiles(side: 'before' | 'after', files: File[]) {
+async function addFiles(side: 'before' | 'after', files: File[], fetchFull?: (() => Promise<File>)[]) {
   if (!files.length) return;
   const list = side === 'before' ? before : after;
   loading = { side, done: 0, total: files.length };
   showHome();
   await modelsReady;
-  for (const file of files) {
+  for (const [i, file] of files.entries()) {
     try {
       const photo = await loadPhoto(file, 1600);
       await new Promise((r) => setTimeout(r, 0));
       const a = analyze(photo);
-      list.push({ id: `s${++seq}`, name: file.name, file, photo, a, angle: classify(a) });
+      list.push({ id: `s${++seq}`, name: file.name, file, fetchFull: fetchFull?.[i], photo, a, angle: classify(a) });
     } catch (e) {
       console.error(file.name, e);
     }
@@ -333,18 +333,22 @@ async function showPatient(p: dbx.Patient) {
 
 async function loadFromDropbox(p: dbx.Patient, b: dbx.Session, a: dbx.Session | null) {
   const all = [...b.files, ...(a?.files ?? [])];
-  const ov = h(`<div class="overlay"><div class="box"><p id="msg">Dropbox からダウンロード中… 0 / ${all.length} 枚</p></div></div>`);
+  const ov = h(`<div class="overlay"><div class="box"><p id="msg">Dropbox から縮小版を取得中… 0 / ${all.length} 枚</p></div></div>`);
   document.body.append(ov);
-  const got: File[] = new Array(all.length);
-  let done = 0;
+  let got: File[];
   try {
-    for (let i = 0; i < all.length; i += 4) {
-      await Promise.all(
-        all.slice(i, i + 4).map(async (e, k) => {
-          got[i + k] = await dbx.download(e.path);
-          $('#msg', ov).textContent = `Dropbox からダウンロード中… ${++done} / ${all.length} 枚`;
-        }),
-      );
+    // 分類・プレビューは縮小版で行い、元サイズは書き出すペアの分だけ後で取る（通信量とメモリの節約）
+    const th = await dbx.thumbnails(
+      all.map((e) => e.path),
+      (n) => ($('#msg', ov).textContent = `Dropbox から縮小版を取得中… ${n} / ${all.length} 枚`),
+    );
+    got = [];
+    for (const [i, f] of th.entries()) {
+      if (f) got.push(f);
+      else {
+        $('#msg', ov).textContent = `縮小版がない写真を取得中…（${all[i].name}）`;
+        got.push(await dbx.download(all[i].path));
+      }
     }
   } catch (e) {
     ov.remove();
@@ -352,6 +356,7 @@ async function loadFromDropbox(p: dbx.Patient, b: dbx.Session, a: dbx.Session | 
     return;
   }
   ov.remove();
+  const fetchers = all.map((e) => () => dbx.download(e.path));
   before.length = 0;
   after.length = 0;
   pairs = [];
@@ -363,8 +368,9 @@ async function loadFromDropbox(p: dbx.Patient, b: dbx.Session, a: dbx.Session | 
     prompt.progress = progressText(progress);
   }
   showHome();
-  await addFiles('before', got.slice(0, b.files.length));
-  if (a) await addFiles('after', got.slice(b.files.length));
+  const nb = b.files.length;
+  await addFiles('before', got.slice(0, nb), fetchers.slice(0, nb));
+  if (a) await addFiles('after', got.slice(nb), fetchers.slice(nb));
 }
 
 function buildPairs() {
@@ -757,7 +763,13 @@ async function exportPairs(singles: boolean) {
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`;
   try {
     for (const p of use) {
-      for (const s of [p.before.shot, p.after.shot]) if (!s.full) s.full = await loadPhoto(s.file, 3200);
+      for (const s of [p.before.shot, p.after.shot]) {
+        if (s.full) continue;
+        // Dropbox の写真は、書き出すペアの分だけ元サイズをダウンロードする
+        if (s.fetchFull) $('#msg', ov).textContent = `元サイズの写真をダウンロード中…（${s.name}）`;
+        s.full = await loadPhoto(s.fetchFull ? await s.fetchFull() : s.file, 3200);
+      }
+      $('#msg', ov).textContent = '高画質で書き出し中…';
       const name = `${stamp}_${p.angle}_${layout}`;
       const o = opts();
       if (singles) {
