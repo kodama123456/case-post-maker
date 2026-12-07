@@ -266,15 +266,16 @@ export function analyze(src: HTMLCanvasElement): Analysis {
       eyes.push({
         cx: ((ex0 + ex1) / 2) * up,
         cy: ((ey0 + ey1) / 2) * up,
+        // 目の形に合わせた横長の楕円（縦は横の約6割）
         rx: w * 0.8 * up,
-        ry: w * 0.72 * up,
+        ry: w * 0.48 * up,
       });
     }
   } else if (fd && fd.keypoints.length >= 2) {
     // 横顔などで目の輪郭が取れない → 顔検出の目の点からおおよその位置（要確認）
     const ex = ((fd.keypoints[0].x + fd.keypoints[1].x) / 2) * aw;
     const ey = ((fd.keypoints[0].y + fd.keypoints[1].y) / 2) * ah - fh * 0.04;
-    eyes.push({ cx: ex * up, cy: ey * up, rx: fw * 0.16 * up, ry: fw * 0.14 * up });
+    eyes.push({ cx: ex * up, cy: ey * up, rx: fw * 0.16 * up, ry: fw * 0.096 * up });
     needsCheck = true;
   } else {
     needsCheck = true;
