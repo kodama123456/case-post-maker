@@ -309,3 +309,4 @@ input[type="range"] { width: 100%; accent-color: var(--ac); }
 
 .lane-f > .note { flex: none; white-space: nowrap; }
 #app[data-screen="pairs"] .foot .btn { max-width: 520px; justify-self: center; }
+.dupmark { color: var(--warn); font-weight: 600; }

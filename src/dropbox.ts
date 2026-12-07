@@ -8,7 +8,49 @@ const KEY = 'case-post-maker-dropbox-v2';
 const SCOPES = 'account_info.read files.metadata.read files.content.read';
 const VERIFIER = 'case-post-maker-dropbox-verifier';
 /** 症例写真の置き場所。この下の全医師のフォルダ（入れ子になっていても）をカルテ番号で検索する */
-export const ROOT = '/症例写真';
+export const ROOT_NAME = '症例写真';
+const ROOT_KEY = 'case-post-maker-dropbox-root';
+
+/**
+ * 症例写真フォルダの場所。アカウントによって見える場所が違う（例: /症例写真、/チーム名/症例写真）ので、
+ * まず /症例写真 を確かめ、なければ Dropbox の検索で「症例写真」という名前のフォルダを探す。見つけた場所は端末に覚える。
+ */
+let rootPath: string | null = null;
+export async function caseRoot(): Promise<string> {
+  if (rootPath) return rootPath;
+  const saved = localStorage.getItem(ROOT_KEY);
+  for (const p of [saved, '/' + ROOT_NAME]) {
+    if (!p) continue;
+    try {
+      const md = await rpc('files/get_metadata', { path: p });
+      if (md['.tag'] === 'folder') return remember(md.path_display);
+    } catch {
+      /* 見つからない → 次の候補 */
+    }
+  }
+  const res = await rpc('files/search_v2', {
+    query: ROOT_NAME,
+    options: { filename_only: true, file_status: 'active', max_results: 100 },
+  });
+  const hits: string[] = res.matches
+    .map((m: { metadata: { metadata: { '.tag': string; name: string; path_display: string } } }) => m.metadata.metadata)
+    .filter((md: { '.tag': string; name: string }) => md['.tag'] === 'folder' && md.name === ROOT_NAME)
+    .map((md: { path_display: string }) => md.path_display)
+    .sort((a: string, b: string) => a.split('/').length - b.split('/').length);
+  if (!hits.length) throw new Error(NO_ROOT);
+  return remember(hits[0]);
+}
+export const NO_ROOT =
+  'このDropboxアカウントからは「症例写真」フォルダが見えません。症例写真フォルダがこのアカウントに共有されているか（チームフォルダのメンバーに入っているか）を確認してください。';
+function remember(p: string) {
+  rootPath = p;
+  try {
+    localStorage.setItem(ROOT_KEY, p);
+  } catch {
+    /* 覚えられなくても動く */
+  }
+  return p;
+}
 const IMG = /\.(jpe?g|heic|png)$/i;
 
 export interface Entry {
@@ -19,6 +61,8 @@ export interface Entry {
 }
 export interface Patient {
   path: string;
+  /** 院（銀座・池袋・福岡など。フォルダ名の先頭の欄から） */
+  clinic: string;
   doctor: string;
   karte: string;
   kana: string;
@@ -39,6 +83,12 @@ const stored = (): { refresh?: string } => {
 };
 export const isLoggedIn = () => !!stored().refresh;
 export function logout() {
+  rootPath = null;
+  try {
+    localStorage.removeItem(ROOT_KEY);
+  } catch {
+    /* noop */
+  }
   localStorage.removeItem(KEY);
   access = null;
   root = undefined;
@@ -192,84 +242,115 @@ export async function thumbnails(paths: string[], onProgress?: (done: number) =>
 }
 
 // ---------- 患者フォルダ ----------
+/** フォルダ名の先頭の院の略称 → 表示名 */
+const CLINIC_LABEL: Record<string, string> = { 銀: '銀座', 池: '池袋', 福: '福岡' };
+export const clinicLabel = (c: string) => CLINIC_LABEL[c] ?? c;
+
+const nfkc = (x: string) => x.normalize('NFKC');
+const toKata = (x: string) => x.replace(/[ぁ-ゖ]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0x60));
+const norm = (x: string) => toKata(nfkc(x)).replace(/[\s　]/g, '').toLowerCase();
+
 /**
  * フォルダ名から患者情報を読み取る。例: 【全顔】銀_18561_ムロイ ヒカル_鼻フル(肋)_貴族猫
- * 区切りの「_」で分け、カルテ番号の次を名前、残りを術式とみなす（院名の有無・括弧書きの欄があっても読めるように）。
+ * 「_」で区切り、カルテ番号の欄（数字だけ、または「銀18561」のように院名の後に数字）を探す。
+ * その前が院、次が名前（(再) のような括弧の欄は飛ばす）、残りが術式。
+ * karte を渡すと、その番号の欄だけを探す。患者フォルダらしくない名前（年の「2025」、撮影回の「1M」など）は null。
  */
-export function parsePatient(e: Entry, karte: string): Patient | null {
+export function parsePatient(e: Entry, karte?: string): Patient | null {
   if (e.tag !== 'folder') return null;
   const tag = e.name.match(/^【([^】]*)】/);
   const parts = e.name.replace(/^【[^】]*】\s*/, '').split('_').map((x) => x.trim());
-  // 「18561」のほか「銀18561」「18561(再)」のように数字の前後に文字が付いていても、数字の並びが一致すれば可
-  const i = parts.findIndex((x) => (x.normalize('NFKC').match(/\d+/g) ?? ([] as string[])).includes(karte));
+  if (parts.length < 2) return null;
+  const numOf = (x: string) => nfkc(x).match(/^(\D*?)(\d{2,})(\D*)$/);
+  const i = parts.findIndex((x) => {
+    const m = numOf(x);
+    return !!m && (karte ? m[2] === karte : true);
+  });
   if (i < 0) return null;
+  const m = numOf(parts[i])!;
   let j = i + 1;
-  while (j < parts.length && /^[(（].*[)）]$/.test(parts[j])) j++; // (院内メモ) などは飛ばす
-  // 医師 = /症例写真/ の次の階層のフォルダ名
+  while (j < parts.length && /^[(（].*[)）]$/.test(parts[j])) j++;
+  const kana = parts[j] ?? '';
+  if (!kana && i === 0) return null;
+  // 医師 = 症例写真フォルダの次の階層のフォルダ名
   const seg = e.path.split('/').filter(Boolean);
-  const r = seg.findIndex((x) => x === ROOT.replace(/^\//, ''));
+  const r = seg.findIndex((x) => x === ROOT_NAME);
   return {
     path: e.path,
+    clinic: [...parts.slice(0, i), m[1]].filter(Boolean).join('_'),
     doctor: r >= 0 && seg[r + 1] && r + 1 < seg.length - 1 ? seg[r + 1] : '',
-    karte,
-    kana: parts[j] ?? '',
+    karte: m[2],
+    kana,
     procedures: parts.slice(j + 1).filter(Boolean).join('_'),
     fullFace: (tag?.[1] ?? '').includes('全'),
   };
 }
 
+/** 入力が候補に当たるか、どのくらい近いか（小さいほど上に出す。当たらなければ null） */
+function rank(p: Patient, q: string): number | null {
+  const n = norm(q);
+  if (/^\d+$/.test(n)) {
+    if (p.karte === n) return 0;
+    if (p.karte.startsWith(n)) return 1 + (p.karte.length - n.length) * 0.01;
+    return p.karte.includes(n) ? 3 : null;
+  }
+  const k = norm(p.kana);
+  if (k.startsWith(n)) return 0.5;
+  if (k.includes(n)) return 2;
+  return norm(p.procedures).includes(n) || norm(p.clinic + clinicLabel(p.clinic)).includes(n) ? 4 : null;
+}
+
 /**
- * カルテ番号で、症例写真フォルダの下（全医師・入れ子も含む）から患者フォルダを探す。
- * Dropbox の検索を使うので、フォルダ一覧を全部読む必要がない。
+ * Dropbox の検索と同じように、入力途中でも候補を出す。カルテ番号でも名前（カナ）でもよい。
+ * 症例写真フォルダの下（全院・全医師・入れ子も含む）が対象。番号が同じ別の院・別の医師の患者も、すべて候補に出す。
  */
-export async function searchPatients(q: string): Promise<Patient[]> {
-  const id = q.normalize('NFKC').replace(/\D/g, '');
-  if (id.length < 2) return [];
+export async function suggestPatients(q: string): Promise<Patient[]> {
+  const n = norm(q);
+  if (!n || (/^\d+$/.test(n) && n.length < 2)) return [];
+  const root = await caseRoot();
   const found: Entry[] = [];
-  let res = await rpc('files/search_v2', {
-    query: id,
-    options: { path: ROOT, filename_only: true, file_status: 'active', max_results: 200 },
-  });
   const take = (r: { matches: { metadata: { metadata: { '.tag': string; name: string; path_display: string } } }[] }) => {
-    for (const m of r.matches) {
-      const md = m.metadata.metadata;
+    for (const mt of r.matches) {
+      const md = mt.metadata.metadata;
       if (md['.tag'] === 'folder') found.push({ tag: 'folder', name: md.name, path: md.path_display });
     }
   };
+  let res = await rpc('files/search_v2', {
+    // ひらがなで入れてもカタカナのフォルダ名に当たるように
+    query: toKata(nfkc(q)).trim(),
+    options: { path: root, filename_only: true, file_status: 'active', max_results: 200 },
+  });
   take(res);
   while (res.has_more && found.length < 400) {
     res = await rpc('files/search/continue_v2', { cursor: res.cursor });
     take(res);
   }
-  // カルテ番号が「_」区切りの一つの欄として入っているフォルダだけ（完全一致 → 前方一致の順）
-  const exact: Patient[] = [];
-  const prefix: Patient[] = [];
-  for (const e of found) {
-    const p = parsePatient(e, id);
-    if (p) {
-      exact.push(p);
-      continue;
-    }
-    const num = (e.name.normalize('NFKC').match(/\d+/g) ?? ([] as string[])).find((x) => x.startsWith(id));
-    const pp = num && id.length >= 3 ? parsePatient(e, num) : null;
-    if (pp) prefix.push(pp);
-  }
-  // 検索で見つからないとき（検索の索引が追いついていない・名前の区切り方が違う等）は、各医師のフォルダを直接一覧して探す
-  if (!exact.length) {
-    for (const e of await allFolders()) {
-      const p = parsePatient(e, id);
-      if (p) exact.push(p);
+  let hits = collect(found, q);
+  // 検索で当たらないとき（索引の遅れ、区切り方の違いなど）は、各医師のフォルダを直接一覧して探す
+  if (!hits.length) hits = collect(await allFolders(), q);
+  return hits.slice(0, 40);
+}
+
+function collect(entries: Entry[], q: string): Patient[] {
+  const out: { p: Patient; r: number }[] = [];
+  const seen = new Set<string>();
+  for (const e of entries) {
+    if (seen.has(e.path)) continue;
+    const p = parsePatient(e);
+    const r = p && rank(p, q);
+    if (p && r !== null) {
+      seen.add(e.path);
+      out.push({ p, r });
     }
   }
-  const uniq = (l: Patient[]) => l.filter((p, k) => l.findIndex((x) => x.path === p.path) === k);
-  return [...uniq(exact), ...uniq(prefix).sort((x, y) => x.karte.length - y.karte.length)];
+  return out.sort((a, b) => a.r - b.r || a.p.karte.localeCompare(b.p.karte)).map((x) => x.p);
 }
 
 /** /症例写真 の下の各医師フォルダの中身（患者フォルダの候補）。この画面を開いている間は使い回す */
 let folderCache: Entry[] | null = null;
 async function allFolders(): Promise<Entry[]> {
   if (!folderCache) {
-    const doctors = (await listFolder(ROOT)).filter((e) => e.tag === 'folder');
+    const doctors = (await listFolder(await caseRoot())).filter((e) => e.tag === 'folder');
     const lists = await Promise.all(doctors.map((d) => listFolder(d.path).catch(() => [] as Entry[])));
     folderCache = lists.flat().filter((e) => e.tag === 'folder');
   }

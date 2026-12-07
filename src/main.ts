@@ -282,8 +282,8 @@ function showDropbox(error = '') {
     return;
   }
   app.append(
-    h(`<label class="search">${icon('search', 20)}<input id="q" inputmode="numeric" pattern="[0-9]*" enterkeyhint="search" autocomplete="off"
-      value="${esc(dbxQuery)}" placeholder="カルテ番号" aria-label="カルテ番号"></label>`),
+    h(`<label class="search">${icon('search', 20)}<input id="q" type="search" enterkeyhint="search" autocomplete="off" autocapitalize="off"
+      value="${esc(dbxQuery)}" placeholder="カルテ番号 または 名前" aria-label="カルテ番号 または 名前"></label>`),
   );
   const results = h(`<div class="results"></div>`);
   app.append(results);
@@ -291,26 +291,35 @@ function showDropbox(error = '') {
   let timer = 0;
   let seqNo = 0;
   const run = async () => {
-    const id = dbxQuery.normalize('NFKC').replace(/\D/g, '');
+    const text = dbxQuery.trim();
+    const isNum = /^[0-9０-９]+$/.test(text);
     results.replaceChildren();
-    if (id.length < 2) return results.append(h(`<p class="note">カルテ番号を入れると、症例写真フォルダ（全医師）から探します。</p>`));
+    if (!text || (isNum && text.length < 2))
+      return results.append(h(`<p class="note">カルテ番号か名前を入れると、症例写真フォルダ（全院・全医師）から候補を出します。</p>`));
     results.append(h(`<p class="note busy">検索中…</p>`));
     const my = ++seqNo;
     let hits: dbx.Patient[];
     try {
-      hits = await dbx.searchPatients(id);
+      hits = await dbx.suggestPatients(text);
     } catch (e) {
       if (my === seqNo) showDropbox(String((e as Error).message ?? e));
       return;
     }
     if (my !== seqNo || screen !== 'dropbox') return;
     results.replaceChildren();
-    if (!hits.length) return results.append(h(`<p class="note">カルテ番号 ${esc(id)} の症例フォルダは見つかりません。</p>`));
+    if (!hits.length) {
+      const where = await dbx.caseRoot().catch(() => '');
+      return results.append(h(`<p class="note">「${esc(text)}」に当たる症例フォルダは見つかりません。${where ? `（探した場所: ${esc(where)}）` : ''}</p>`));
+    }
+    // 同じカルテ番号が複数ある（別の院・別の医師）ときは、その旨を出して選んでもらう
+    const dup = new Set(hits.filter((p, i) => hits.findIndex((x) => x.karte === p.karte) !== i).map((p) => p.karte));
+    results.append(h(`<p class="note">${hits.length} 件の候補${dup.size ? '（同じ番号が複数あります。院・医師・名前で選んでください）' : ''}</p>`));
     const list = h(`<div class="list"></div>`);
-    for (const p of hits.slice(0, 30)) {
+    for (const p of hits) {
       const row = h(`<button class="prow">
         <span class="av">${esc(p.kana.slice(0, 1) || '?')}</span>
-        <span class="prow-t"><b>${esc(p.kana)}</b><small><span class="mono">${p.karte}</span>　${esc(p.doctor || '—')}${p.fullFace ? '・全顔' : ''}</small>
+        <span class="prow-t"><b>${esc(p.kana || '—')}</b>
+          <small><span class="mono">${p.karte}</span>　${esc(dbx.clinicLabel(p.clinic) || '—')}・${esc(p.doctor || '—')}${p.fullFace ? '・全顔' : ''}${dup.has(p.karte) ? '　<span class="dupmark">番号重複</span>' : ''}</small>
           <small>${esc(p.procedures || '—')}</small></span>${icon('chev', 18)}</button>`);
       row.onclick = () => showPatient(p);
       list.append(row);
@@ -320,7 +329,7 @@ function showDropbox(error = '') {
   q.oninput = () => {
     dbxQuery = q.value;
     clearTimeout(timer);
-    timer = window.setTimeout(run, 350);
+    timer = window.setTimeout(run, 250);
   };
   run();
   if (!dbxQuery) q.focus();
@@ -331,7 +340,7 @@ async function showPatient(p: dbx.Patient) {
   app.replaceChildren(
     h(topBar(backBtn('検索に戻る'), esc(p.kana))),
     h(prog(0)),
-    h(`<section class="card pinfo"><span class="mono kno">${p.karte}</span><span>${esc(p.doctor || '—')}${p.fullFace ? '・全顔' : ''}</span>
+    h(`<section class="card pinfo"><span class="mono kno">${p.karte}</span><span>${esc(dbx.clinicLabel(p.clinic) || '—')}・${esc(p.doctor || '—')}${p.fullFace ? '・全顔' : ''}</span>
       <small>${esc(p.procedures || '—')}</small></section>`),
     h(`<p class="note busy" id="st">フォルダを確認中…</p>`),
   );
