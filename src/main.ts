@@ -186,7 +186,7 @@ function showHome() {
   };
   const has = before.length > 0 || after.length > 0;
   app.replaceChildren(
-    h(topBar('', '症例投稿メーカー', `<button class="ib ${has ? '' : 'hidden'}" id="reset" aria-label="やり直す">${icon('refresh')}</button>`)),
+    h(topBar('', 'Aligne', `<button class="ib ${has ? '' : 'hidden'}" id="reset" aria-label="やり直す">${icon('refresh')}</button>`)),
     h(prog(0)),
   );
   if (modelsState === 'loading') app.append(h(`<p class="note busy">顔の解析を準備中…（初回のみ少し時間がかかります）</p>`));

@@ -1,7 +1,7 @@
 // オフライン対応: アプリ本体と解析モデルを端末に保存して、2回目以降はネットなしで使えるようにする。
 // 写真は扱わない（写真はネットワークにもキャッシュにも出ない）。
 // 初回はページ側が読み込んだものをそのまま保存するので、二重にダウンロードしない。
-const CACHE = 'case-post-maker-v1';
+const CACHE = 'case-post-maker-v2';
 const MODEL_HOSTS = ['storage.googleapis.com', 'unpkg.com'];
 
 self.addEventListener('install', () => self.skipWaiting());
