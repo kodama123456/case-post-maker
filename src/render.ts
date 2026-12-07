@@ -29,8 +29,8 @@ export interface Adjust {
   zoom: number;
   dx: number;
   dy: number;
-  /** 傾き（度）。枠の中央を中心に回す */
-  rot: number;
+  /** 傾き（度）。＋で時計回り */
+  rot?: number;
 }
 export const NO_ADJUST: Adjust = { zoom: 1, dx: 0, dy: 0, rot: 0 };
 
@@ -167,10 +167,10 @@ function baseMatrix(a: Analysis, angle: Angle, layout: Layout, CW: number, CH: n
   return mul(T(CW / 2, eyeY * CH), mul(S(k), mul(T(-c.x, 0), toEye)));
 }
 
-/** 手動調整（枠の中央を基準に傾け・拡大し、移動） */
+/** 手動調整（枠の中央を基準に回転・拡大し、移動） */
 function adjMatrix(adj: Adjust, CW: number, CH: number): Mat {
   const r = ((adj.rot ?? 0) * Math.PI) / 180;
-  return mul(T(CW / 2 + adj.dx * CW, CH / 2 + adj.dy * CH), mul(S(adj.zoom), mul(Rot(r), T(-CW / 2, -CH / 2))));
+  return mul(T(CW / 2 + adj.dx * CW, CH / 2 + adj.dy * CH), mul(Rot(r), mul(S(adj.zoom), T(-CW / 2, -CH / 2))));
 }
 
 /**

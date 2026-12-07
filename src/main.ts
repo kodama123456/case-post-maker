@@ -246,26 +246,37 @@ function showDropbox(error = '') {
     showDropbox();
   };
   if (!dbx.isLoggedIn()) {
-    app.append(h(`<p class="note">症例写真フォルダ（/症例写真/守屋・/症例写真/鉄）から、術前・術後の写真をまとめて読み込みます。最初に一度だけ Dropbox へのログインが必要です。</p>`));
+    app.append(h(`<p class="note">Dropbox の症例写真フォルダから、術前・術後の写真をまとめて読み込みます。最初に一度だけ Dropbox へのログインが必要です。</p>`));
     app.append(h(`<button class="btn" id="login">Dropbox にログイン</button>`));
     $('#login').onclick = () => dbx.login().catch((e) => showDropbox(String(e.message ?? e)));
     return;
   }
-  app.append(h(`<div class="list"><div class="row col"><div>カルテ番号 または 名前（カナ）</div>
-    <input id="q" inputmode="search" enterkeyhint="search" autocomplete="off" value="${esc(dbxQuery)}" placeholder="23047 / イガラシ"></div></div>`));
+  app.append(h(`<div class="list"><div class="row col"><div>カルテ番号（ID）</div>
+    <input id="q" inputmode="numeric" pattern="[0-9]*" enterkeyhint="search" autocomplete="off" value="${esc(dbxQuery)}" placeholder="18561"></div></div>`));
   const results = h(`<div></div>`);
   app.append(results);
   const q = $<HTMLInputElement>('#q');
-  let patients: dbx.Patient[] | null = null;
-  const render = () => {
-    if (!patients) return;
-    const hits = dbx.searchPatients(patients, dbxQuery);
+  let timer = 0;
+  let seqNo = 0;
+  const run = async () => {
+    const id = dbxQuery.normalize('NFKC').replace(/\D/g, '');
     results.replaceChildren();
-    if (!dbxQuery.trim()) return results.append(h(`<p class="note">${patients.length} 人の症例フォルダがあります。</p>`));
-    if (!hits.length) return results.append(h(`<p class="note">見つかりません。</p>`));
+    if (id.length < 2) return results.append(h(`<p class="note">カルテ番号を入れると、症例写真フォルダ（全医師）から探します。</p>`));
+    results.append(h(`<p class="note">検索中…</p>`));
+    const my = ++seqNo;
+    let hits: dbx.Patient[];
+    try {
+      hits = await dbx.searchPatients(id);
+    } catch (e) {
+      if (my === seqNo) showDropbox(String((e as Error).message ?? e));
+      return;
+    }
+    if (my !== seqNo || screen !== 'dropbox') return;
+    results.replaceChildren();
+    if (!hits.length) return results.append(h(`<p class="note">カルテ番号 ${esc(id)} の症例フォルダは見つかりません。</p>`));
     const list = h(`<div class="list"></div>`);
     for (const p of hits.slice(0, 30)) {
-      const row = h(`<button class="row dbxrow"><div><b>${esc(p.kana)}</b>　${p.karte}<span class="sub">（${esc(p.doctor)}${p.fullFace ? '・全顔' : ''}）</span>
+      const row = h(`<button class="row dbxrow"><div><b>${esc(p.kana)}</b>　${p.karte}<span class="sub">（${esc(p.doctor || '—')}${p.fullFace ? '・全顔' : ''}）</span>
         <div class="sub">${esc(p.procedures || '—')}</div></div><span>›</span></button>`);
       row.onclick = () => showPatient(p);
       list.append(row);
@@ -274,16 +285,10 @@ function showDropbox(error = '') {
   };
   q.oninput = () => {
     dbxQuery = q.value;
-    render();
+    clearTimeout(timer);
+    timer = window.setTimeout(run, 350);
   };
-  results.append(h(`<p class="note">症例フォルダを読み込み中…</p>`));
-  dbx
-    .allPatients()
-    .then((list) => {
-      patients = list;
-      if (screen === 'dropbox') render();
-    })
-    .catch((e) => screen === 'dropbox' && showDropbox(String(e.message ?? e)));
+  run();
   if (!dbxQuery) q.focus();
 }
 
@@ -403,7 +408,10 @@ function showPairs() {
     if (!pairs.length) listEl.append(h(`<p class="note">同じ角度の術前・術後がそろった写真がありません。下の「分類を直す」で角度を変えてください。</p>`));
     pairs.forEach((p, i) => {
       const card = h(`<div class="card">
-        <div class="row"><label class="check"><input type="checkbox" ${p.use ? 'checked' : ''}> <b>${ANGLE_LABEL[p.angle]}</b></label>
+        <div class="row"><label class="check"><input type="checkbox" ${p.use ? 'checked' : ''}>
+          <select class="anglesel" aria-label="方向">${ANGLES.map(
+            (g) => `<option value="${g}" ${g === p.angle ? 'selected' : ''}>${ANGLE_LABEL[g]}</option>`,
+          ).join('')}</select></label>
           <span class="note">${diffNote(p)}</span></div>
         <div class="preview"></div>
         <button class="cmp" data-act="c">押している間、色補正なしで表示</button>
@@ -426,6 +434,11 @@ function showPairs() {
       };
       cmp.onpointerup = cmp.onpointerleave = cmp.onpointercancel = () => cmp.classList.contains('on') && showRaw(false);
       $<HTMLInputElement>('input', card).onchange = (e) => (p.use = (e.target as HTMLInputElement).checked);
+      // 方向の付け替え（配置のルール・書き出しのファイル名も変わる）
+      $<HTMLSelectElement>('.anglesel', card).onchange = (e) => {
+        p.angle = (e.target as HTMLSelectElement).value as Angle;
+        drawList();
+      };
       card.querySelectorAll<HTMLButtonElement>('button[data-act]').forEach((b) => {
         b.onclick = () => {
           const act = b.dataset.act;

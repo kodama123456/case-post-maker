@@ -365,7 +365,7 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
         let da = t.ang - pinch.ang;
         if (da > 180) da -= 360;
         if (da < -180) da += 360;
-        adj().rot = clamp(Math.round((pinch.rot + da) * 10) / 10, -45, 45);
+        adj().rot = clamp(Math.round((pinch.rot + da) * 10) / 10, -20, 20);
       }
       moved = true;
       redraw(sel);
@@ -414,7 +414,7 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
     const dx = ev.clientX - dialStart.x;
     if (Math.abs(dx) > 2) moved = true;
     if (sub === 'zoom') adj().zoom = clamp(dialStart.v * Math.exp(dx * 0.003), 0.3, 6);
-    else adj().rot = clamp(Math.round((dialStart.v + dx * 0.05) * 10) / 10, -45, 45);
+    else adj().rot = clamp(Math.round((dialStart.v + dx * 0.05) * 10) / 10, -20, 20);
     redraw(sel);
   };
   dial.onpointerup = dial.onpointercancel = () => {
