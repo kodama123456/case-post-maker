@@ -1,27 +1,20 @@
 import './style.css';
-import { analyze, loadModels, type Ellipse } from './detect';
+import { analyze, loadModels } from './detect';
 import { ANGLES, ANGLE_LABEL, classify, makePairs, type Angle, type Shot } from './classify';
 import {
   LAYOUT,
-  cellSize,
   colorPlan,
   newSide,
   renderPair,
-  renderSide,
   renderSingles,
-  sideMatrix,
-  apply,
-  scaleOf,
-  invDelta,
-  NO_ADJUST,
   type Layout,
   type Options,
   type PairState,
-  type Side,
 } from './render';
 import { PROGRESS_OPTIONS, afterLabel, buildPrompt, progressText, type Progress, type PromptInput } from './prompt';
 import { loadSettings, saveSettings } from './settings';
 import * as dbx from './dropbox';
+import { openEditor } from './editor';
 
 const BASE = import.meta.env.BASE_URL;
 const app = document.getElementById('app')!;
@@ -536,215 +529,29 @@ function chooseShot(p: PairState, which: 'before' | 'after', redraw: () => void)
   document.body.append(ov);
 }
 
-// ---------- 画面3: 位置・ぼかしの調整 ----------
+// ---------- 画面3: 位置・ぼかしの調整（src/editor.ts） ----------
 function showEditor(index: number) {
   screen = 'edit';
   const p = pairs[index];
-  let which: 'before' | 'after' = 'before';
-  // 編集用のコピー
-  const copy = (s: Side): Side => ({
-    shot: s.shot,
-    adj: { lr: { ...s.adj.lr }, tb: { ...s.adj.tb } },
-    blurs: s.blurs.map((e) => ({ ...e })),
+  openEditor(app, {
+    pair: p,
+    layout,
+    blurOn,
+    colorMatch: settings.colorMatch,
+    blurSize: settings.blurSize,
+    opts,
+    setColorMatch: (v) => {
+      settings.colorMatch = v;
+      saveSettings(settings);
+    },
+    onCancel: showPairs,
+    onDone: (r) => {
+      p.before = r.before;
+      p.after = r.after;
+      blurOn = r.blurOn;
+      showPairs();
+    },
   });
-  const work = { before: copy(p.before), after: copy(p.after) };
-  let selected = -1;
-  const { CW: fw, CH: fh } = cellSize(layout);
-  const k = Math.min(1, 640 / Math.max(fw, fh));
-  const CW = Math.round(fw * k);
-  const CH = Math.round(fh * k);
-
-  app.replaceChildren(
-    h(`<div class="bar"><div class="side"><button class="link" id="cancel">キャンセル</button></div>
-      <div class="title">${ANGLE_LABEL[p.angle]}（${LAYOUT[layout].label}）</div>
-      <div class="side r"><button class="link" id="done"><b>完了</b></button></div></div>`),
-    h(`<div class="seg wide" id="which"><button data-w="before" class="on">術前</button><button data-w="after">術後</button></div>`),
-  );
-  const stage = h(`<div class="stage"></div>`);
-  const cv = document.createElement('canvas');
-  cv.width = CW;
-  cv.height = CH;
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('viewBox', `0 0 ${CW} ${CH}`);
-  stage.append(cv, svg);
-  app.append(stage);
-  app.append(h(`<p class="note">術後は顔の特徴点で術前に自動で重ねています。術前を動かすと術後も一緒に動きます。<br>
-    1本指でドラッグ → 移動、2本指でピンチ → 拡大・縮小。ぼかし（点線）はタップで選んでから動かせます。</p>`));
-  app.append(
-    h(`<div class="btns">
-      <button class="btn ghost" id="add">＋ ぼかしを追加</button>
-      <button class="btn ghost" id="del" disabled>選んだぼかしを削除</button>
-      <button class="btn ghost" id="auto">自動配置に戻す</button>
-      <button class="btn ghost" id="onion">重ねて確認</button></div>`),
-  );
-
-  const ctx = cv.getContext('2d')!;
-  let raf = 0;
-  const side = () => work[which];
-  const wp = () => ({ angle: p.angle, before: work.before, after: work.after });
-  const tf = () => sideMatrix(wp(), which, layout, CW, CH);
-  let onion = false;
-  const draw = () => {
-    raf = 0;
-    const g = colorPlan(work.before.shot.a, work.after.shot.a, settings.colorMatch);
-    const o = { ...opts(), labels: false };
-    const other = which === 'before' ? 'after' : 'before';
-    ctx.globalAlpha = 1;
-    ctx.drawImage(renderSide(side(), tf(), CW, CH, which === 'before' ? g.before : g.after, o, '', layout), 0, 0);
-    if (onion) {
-      ctx.globalAlpha = 0.5;
-      ctx.drawImage(renderSide(work[other], sideMatrix(wp(), other, layout, CW, CH), CW, CH, g[other], { ...o, blurOn: false }, '', layout), 0, 0);
-      ctx.globalAlpha = 1;
-    }
-    const M = tf();
-    const s = scaleOf(M);
-    svg.innerHTML = blurOn
-      ? side()
-          .blurs.map((e, i) => {
-            const rx = e.rx * s * settings.blurSize;
-            const ry = e.ry * s * settings.blurSize;
-            const c = apply(M, e.cx, e.cy);
-            return `<ellipse cx="${c.x}" cy="${c.y}" rx="${rx}" ry="${ry}" fill="none"
-              stroke="${i === selected ? '#ff9f0a' : '#0a84ff'}" stroke-width="${i === selected ? 4 : 2.5}" stroke-dasharray="8 6"/>`;
-          })
-          .join('')
-      : '';
-    ($('#del') as HTMLButtonElement).disabled = selected < 0 || !blurOn;
-  };
-  const redraw = () => {
-    if (!raf) raf = requestAnimationFrame(draw);
-  };
-  draw();
-
-  const toCell = (ev: PointerEvent) => {
-    const r = cv.getBoundingClientRect();
-    return { x: ((ev.clientX - r.left) / r.width) * CW, y: ((ev.clientY - r.top) / r.height) * CH };
-  };
-  const hit = (pt: { x: number; y: number }) => {
-    if (!blurOn) return -1;
-    const M = tf();
-    const s = scaleOf(M);
-    const bl = side().blurs;
-    for (let i = bl.length - 1; i >= 0; i--) {
-      const e = bl[i];
-      const rx = Math.max(24, e.rx * s * settings.blurSize);
-      const ry = Math.max(24, e.ry * s * settings.blurSize);
-      const c = apply(M, e.cx, e.cy);
-      const dx = (pt.x - c.x) / rx;
-      const dy = (pt.y - c.y) / ry;
-      if (dx * dx + dy * dy <= 1) return i;
-    }
-    return -1;
-  };
-  const pts = new Map<number, { x: number; y: number }>();
-  let pinch: { d: number; zoom: number; rx: number; ry: number } | null = null;
-  let moved = false;
-  let downHit = -1;
-  const dist = () => {
-    const [a, b] = [...pts.values()];
-    return Math.hypot(a.x - b.x, a.y - b.y);
-  };
-  stage.onpointerdown = (ev) => {
-    stage.setPointerCapture(ev.pointerId);
-    pts.set(ev.pointerId, toCell(ev));
-    if (pts.size === 1) {
-      moved = false;
-      downHit = hit(toCell(ev));
-      if (downHit >= 0) selected = downHit;
-      redraw();
-    } else if (pts.size === 2) {
-      const e = selected >= 0 ? side().blurs[selected] : null;
-      pinch = { d: dist(), zoom: side().adj[layout].zoom, rx: e?.rx ?? 0, ry: e?.ry ?? 0 };
-    }
-  };
-  stage.onpointermove = (ev) => {
-    const prev = pts.get(ev.pointerId);
-    if (!prev) return;
-    const pt = toCell(ev);
-    pts.set(ev.pointerId, pt);
-    const adj = side().adj[layout];
-    if (pts.size === 2 && pinch) {
-      const r = dist() / Math.max(1, pinch.d);
-      if (selected >= 0) {
-        side().blurs[selected].rx = pinch.rx * r;
-        side().blurs[selected].ry = pinch.ry * r;
-      } else adj.zoom = Math.min(6, Math.max(0.3, pinch.zoom * r));
-      moved = true;
-      redraw();
-      return;
-    }
-    if (pts.size !== 1) return;
-    const dx = pt.x - prev.x;
-    const dy = pt.y - prev.y;
-    if (Math.abs(dx) + Math.abs(dy) > 0.5) moved = true;
-    if (downHit >= 0) {
-      const d = invDelta(tf(), dx, dy);
-      side().blurs[downHit].cx += d.x;
-      side().blurs[downHit].cy += d.y;
-    } else {
-      adj.dx += dx / CW;
-      adj.dy += dy / CH;
-    }
-    redraw();
-  };
-  const up = (ev: PointerEvent) => {
-    pts.delete(ev.pointerId);
-    if (pts.size < 2) pinch = null;
-    if (pts.size === 0) {
-      if (!moved && downHit < 0) selected = -1;
-      downHit = -1;
-      redraw();
-    }
-  };
-  stage.onpointerup = up;
-  stage.onpointercancel = up;
-
-  $('#which').querySelectorAll('button').forEach((b) => {
-    b.onclick = () => {
-      which = b.dataset.w as 'before' | 'after';
-      selected = -1;
-      $('#which').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
-      redraw();
-    };
-  });
-  $('#add').onclick = () => {
-    const M = tf();
-    const det = M[0] * M[3] - M[1] * M[2];
-    const qx = CW / 2 - M[4], qy = CH * 0.4 - M[5];
-    const e: Ellipse = {
-      cx: (M[3] * qx - M[2] * qy) / det,
-      cy: (-M[1] * qx + M[0] * qy) / det,
-      rx: side().shot.a.faceW * 0.16,
-      ry: side().shot.a.faceW * 0.14,
-    };
-    side().blurs.push(e);
-    blurOn = true;
-    selected = side().blurs.length - 1;
-    redraw();
-  };
-  $('#del').onclick = () => {
-    if (selected < 0) return;
-    side().blurs.splice(selected, 1);
-    selected = -1;
-    redraw();
-  };
-  $('#auto').onclick = () => {
-    side().adj[layout] = { ...NO_ADJUST };
-    side().blurs = side().shot.a.eyes.map((e) => ({ ...e }));
-    selected = -1;
-    redraw();
-  };
-  $('#onion').onclick = () => {
-    onion = !onion;
-    $('#onion').textContent = onion ? '重ねるのをやめる' : '重ねて確認';
-    redraw();
-  };
-  $('#cancel').onclick = showPairs;
-  $('#done').onclick = () => {
-    p.before = work.before;
-    p.after = work.after;
-    showPairs();
-  };
 }
 
 // ---------- 書き出し ----------

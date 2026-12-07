@@ -1,0 +1,587 @@
+/**
+ * 調整画面（A2「Live」）。
+ * 書き出す形のまま BEFORE と AFTER を並べ、触った方の写真を選んで直接動かす。
+ * 術前を動かすと術後も一緒に動く（重ね合わせを崩さないため）。術後だけを動かすと術後だけが動く。
+ */
+import type { Ellipse } from './detect';
+import { ANGLE_LABEL } from './classify';
+import {
+  LAYOUT,
+  NO_ADJUST,
+  apply,
+  cellSize,
+  colorPlan,
+  invDelta,
+  renderSide,
+  scaleOf,
+  sideMatrix,
+  type Adjust,
+  type Layout,
+  type Options,
+  type PairState,
+  type Side,
+} from './render';
+import { icon } from './icons';
+
+export interface EditorCtx {
+  pair: PairState;
+  layout: Layout;
+  blurOn: boolean;
+  colorMatch: number;
+  blurSize: number;
+  opts: () => Options;
+  /** 色合わせの強さ（全ペア共通の設定）を保存する */
+  setColorMatch: (v: number) => void;
+  onDone: (r: { before: Side; after: Side; blurOn: boolean }) => void;
+  onCancel: () => void;
+}
+
+type Which = 'before' | 'after';
+type Tab = 'tf' | 'eye' | 'color' | 'onion' | 'auto';
+type Sub = 'move' | 'zoom' | 'rot';
+
+const TABS: [Tab, string, string][] = [
+  ['tf', 'sliders', '変形'],
+  ['eye', 'blur', '目元'],
+  ['color', 'color', '色'],
+  ['onion', 'onion', '重ね'],
+  ['auto', 'wand', '自動'],
+];
+
+const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
+const other = (w: Which): Which => (w === 'before' ? 'after' : 'before');
+
+export function openEditor(root: HTMLElement, ctx: EditorCtx) {
+  const p = ctx.pair;
+  const layout = ctx.layout;
+  const L = LAYOUT[layout];
+  const copy = (s: Side): Side => ({
+    shot: s.shot,
+    adj: { lr: { ...NO_ADJUST, ...s.adj.lr }, tb: { ...NO_ADJUST, ...s.adj.tb } },
+    blurs: s.blurs.map((e) => ({ ...e })),
+  });
+  const work = { before: copy(p.before), after: copy(p.after) };
+  const color0 = ctx.colorMatch;
+  let colorMatch = ctx.colorMatch;
+  let blurOn = ctx.blurOn;
+  let sel: Which = 'after';
+  let tab: Tab = 'tf';
+  let sub: Sub = 'zoom';
+  let selBlur = -1;
+  let link = true;
+  let onion = 0;
+  let onionAlpha = 0.5;
+  let raw = false;
+
+  const { CW: fw, CH: fh } = cellSize(layout);
+  const k = Math.min(1, 560 / Math.max(fw, fh));
+  const CW = Math.round(fw * k);
+  const CH = Math.round(fh * k);
+  const wp = (): PairState => ({ angle: p.angle, before: work.before, after: work.after });
+  const tf = (w: Which) => sideMatrix(wp(), w, layout, CW, CH);
+  const adj = (w: Which = sel): Adjust => work[w].adj[layout];
+
+  // ---------- DOM ----------
+  const el = document.createElement('div');
+  el.className = 'ed';
+  const cellHtml = (w: Which) => `<div class="ed-cell" data-w="${w}">
+      <canvas width="${CW}" height="${CH}"></canvas>
+      <svg viewBox="0 0 ${CW} ${CH}"></svg>
+      <span class="ed-tag sel">選択中</span><span class="ed-tag fol">${icon('link', 12)}連動</span></div>`;
+  const ratio = L.w / L.h;
+  el.innerHTML = `
+    <header class="ed-top">
+      <button class="ed-ic" data-a="cancel" aria-label="キャンセル">${icon('close')}</button>
+      <div class="ed-title">${ANGLE_LABEL[p.angle]}<small>${L.label} ${L.w}×${L.h}</small></div>
+      <button class="ed-ic" data-a="undo" aria-label="取り消す">${icon('undo')}</button>
+      <button class="ed-ic" data-a="redo" aria-label="やり直す">${icon('redo')}</button>
+      <button class="ed-ok" data-a="done" aria-label="完了">${icon('check', 24)}</button>
+    </header>
+    <div class="ed-stage">
+      <div class="ed-canvas ${layout}" style="aspect-ratio:${L.w}/${L.h};width:min(100cqw, calc(100cqh * ${ratio.toFixed(4)}))">
+        ${cellHtml('before')}${cellHtml('after')}
+      </div>
+      <span class="ed-badge">${icon('compare', 14)}色補正なし</span>
+      <button class="ed-cmp" data-hold aria-label="押している間、色補正なしで表示">${icon('compare')}</button>
+    </div>
+    <div class="ed-side">
+      <section class="ed-panel" data-p="tf">
+        <h3 class="ed-h">${icon('sliders', 16)}変形<span class="ed-who"></span></h3>
+        <div class="ed-subs">
+          <button class="ed-sub" data-sub="move" aria-label="移動">${icon('move')}<small data-v="move"></small></button>
+          <button class="ed-sub" data-sub="zoom" aria-label="拡大・縮小">${icon('zoom')}<small data-v="zoom"></small></button>
+          <button class="ed-sub" data-sub="rot" aria-label="傾き">${icon('rotate')}<small data-v="rot"></small></button>
+        </div>
+        <div class="ed-dial" aria-label="左右にドラッグして調整。2回タップで元に戻す">
+          <span class="ed-dial-v"></span><div class="ed-ticks"></div><div class="ed-mark"></div>
+        </div>
+        <div class="ed-nudge">
+          <button class="ed-chip" data-n="-1,0" aria-label="左へ">${icon('left')}</button>
+          <button class="ed-chip" data-n="0,-1" aria-label="上へ">${icon('up')}</button>
+          <button class="ed-chip" data-n="0,1" aria-label="下へ">${icon('down')}</button>
+          <button class="ed-chip" data-n="1,0" aria-label="右へ">${icon('right')}</button>
+        </div>
+      </section>
+      <section class="ed-panel" data-p="eye">
+        <h3 class="ed-h">${icon('blur', 16)}目元ぼかし</h3>
+        <div class="ed-chips">
+          <label class="ed-chip ed-toggle"><input type="checkbox" data-c="eyeOn"><span>ぼかす</span></label>
+          <button class="ed-chip" data-a="eyeAdd" aria-label="ぼかしを追加">${icon('plus', 20)}</button>
+          <button class="ed-chip" data-a="eyeDel" aria-label="選んだぼかしを削除">${icon('trash', 20)}</button>
+          <button class="ed-chip" data-a="eyeLink" aria-label="左右の目をいっしょに動かす">${icon('link', 20)}</button>
+        </div>
+        <div class="ed-sl">${icon('blur', 18)}<input type="range" data-c="eyeSize" min="0.04" max="0.4" step="0.005" aria-label="ぼかしの大きさ"><small data-v="eye"></small></div>
+      </section>
+      <section class="ed-panel" data-p="color">
+        <h3 class="ed-h">${icon('color', 16)}色合わせ</h3>
+        <div class="ed-sl">${icon('color', 18)}<input type="range" data-c="color" min="0" max="1" step="0.05" aria-label="色合わせの強さ"><small data-v="color"></small></div>
+        <div class="ed-chips"><button class="ed-chip wide" data-hold>${icon('compare', 20)}<span>押している間 補正なし</span></button></div>
+      </section>
+      <section class="ed-panel" data-p="onion">
+        <h3 class="ed-h">${icon('onion', 16)}重ねて確認</h3>
+        <div class="ed-chips"><label class="ed-chip ed-toggle wide"><input type="checkbox" data-c="onionOn"><span data-v="onionLabel"></span></label></div>
+        <div class="ed-sl">${icon('onion', 18)}<input type="range" data-c="onion" min="0.1" max="0.9" step="0.05" aria-label="重ねる濃さ"><small data-v="onion"></small></div>
+      </section>
+      <section class="ed-panel" data-p="auto">
+        <h3 class="ed-h">${icon('wand', 16)}自動配置に戻す</h3>
+        <div class="ed-chips">
+          <button class="ed-chip wide" data-a="autoSel">${icon('wand', 20)}<span data-v="autoSel"></span></button>
+          <button class="ed-chip wide" data-a="autoAll"><span>両方</span></button>
+        </div>
+      </section>
+      <nav class="ed-tabs">${TABS.map(
+        ([t, ic, lab]) => `<button class="ed-tab" data-tab="${t}">${icon(ic, 24)}<span>${lab}</span></button>`,
+      ).join('')}</nav>
+    </div>`;
+  root.replaceChildren(el);
+
+  const q = <T extends Element = HTMLElement>(s: string) => el.querySelector(s) as T;
+  const qa = <T extends Element = HTMLElement>(s: string) => [...el.querySelectorAll(s)] as T[];
+  const cells = {} as Record<Which, { box: HTMLElement; cv: HTMLCanvasElement; g: CanvasRenderingContext2D; svg: SVGSVGElement }>;
+  for (const w of ['before', 'after'] as Which[]) {
+    const box = q(`.ed-cell[data-w="${w}"]`);
+    const cv = box.querySelector('canvas')!;
+    cells[w] = { box, cv, g: cv.getContext('2d')!, svg: box.querySelector('svg')! };
+  }
+  const canvasBox = q('.ed-canvas');
+  const dial = q('.ed-dial');
+  const ticks = q('.ed-ticks');
+
+  // ---------- 履歴（取り消し・やり直し） ----------
+  const snap = () =>
+    JSON.stringify({
+      b: { adj: work.before.adj, blurs: work.before.blurs },
+      a: { adj: work.after.adj, blurs: work.after.blurs },
+    });
+  const hist = [snap()];
+  let hi = 0;
+  const commit = () => {
+    const s = snap();
+    if (s === hist[hi]) return;
+    hist.splice(hi + 1);
+    hist.push(s);
+    hi = hist.length - 1;
+    redraw();
+  };
+  const restore = (s: string) => {
+    const o = JSON.parse(s);
+    work.before.adj = o.b.adj;
+    work.before.blurs = o.b.blurs;
+    work.after.adj = o.a.adj;
+    work.after.blurs = o.a.blurs;
+    selBlur = -1;
+    redraw();
+  };
+
+  // ---------- 描画 ----------
+  const dirty: Record<Which, boolean> = { before: true, after: true };
+  let raf = 0;
+  /** w を変えたら、描き直しが必要な枠に印を付ける */
+  const redraw = (w?: Which) => {
+    if (!w || w === 'before' || onion) dirty.before = dirty.after = true;
+    else dirty[w] = true;
+    if (!raf) raf = requestAnimationFrame(draw);
+  };
+  const render = (w: Which) => {
+    const { g, svg } = cells[w];
+    const plan = colorPlan(work.before.shot.a, work.after.shot.a, raw ? 0 : colorMatch);
+    const o: Options = { ...ctx.opts(), blurOn, colorMatch: raw ? 0 : colorMatch };
+    const M = tf(w);
+    const label = w === 'before' ? 'BEFORE' : o.afterLabel;
+    g.globalAlpha = 1;
+    g.drawImage(renderSide(work[w], M, CW, CH, plan[w], o, label, layout), 0, 0);
+    if (onion && w === sel) {
+      const ow = other(w);
+      g.globalAlpha = onionAlpha;
+      g.drawImage(renderSide(work[ow], tf(ow), CW, CH, plan[ow], { ...o, blurOn: false, labels: false }, '', layout), 0, 0);
+      g.globalAlpha = 1;
+    }
+    // ぼかしの枠（目元を開いている時だけ、選んだ写真に出す）
+    if (tab === 'eye' && w === sel) {
+      const s = scaleOf(M);
+      svg.innerHTML = work[w].blurs
+        .map((e, i) => {
+          const c = apply(M, e.cx, e.cy);
+          const on = i === selBlur;
+          return `<ellipse cx="${c.x}" cy="${c.y}" rx="${e.rx * s * ctx.blurSize}" ry="${e.ry * s * ctx.blurSize}"
+            fill="none" stroke="${on ? '#E5B567' : 'rgba(255,255,255,.85)'}" stroke-width="${on ? 3 : 2}" ${on ? '' : 'stroke-dasharray="6 5"'}/>`;
+        })
+        .join('');
+    } else svg.innerHTML = '';
+  };
+  const draw = () => {
+    raf = 0;
+    for (const w of ['before', 'after'] as Which[]) {
+      if (dirty[w]) {
+        render(w);
+        dirty[w] = false;
+      }
+    }
+    sync();
+  };
+
+  /** ボタン・数値の表示を今の状態に合わせる */
+  const sync = () => {
+    const a = adj();
+    const vals: Record<Sub, string> = {
+      move: `${Math.round(a.dx * 100)}, ${Math.round(a.dy * 100)}`,
+      zoom: `${Math.round(a.zoom * 100)}%`,
+      rot: `${(a.rot ?? 0).toFixed(1)}°`,
+    };
+    for (const s of ['move', 'zoom', 'rot'] as Sub[]) q(`[data-v="${s}"]`).textContent = vals[s];
+    qa('.ed-sub').forEach((b) => b.classList.toggle('on', b.dataset.sub === sub));
+    dial.hidden = sub === 'move';
+    q('.ed-nudge').hidden = sub !== 'move';
+    q('.ed-dial-v').textContent = sub === 'move' ? '' : vals[sub];
+    ticks.style.backgroundPositionX = `${sub === 'zoom' ? Math.log(a.zoom) * 300 : (a.rot ?? 0) * 20}px`;
+    q('.ed-who').textContent = sel === 'before' ? 'BEFORE（AFTERも一緒に動く）' : 'AFTER';
+    q<HTMLButtonElement>('[data-a="undo"]').disabled = hi === 0;
+    q<HTMLButtonElement>('[data-a="redo"]').disabled = hi >= hist.length - 1;
+    for (const w of ['before', 'after'] as Which[]) {
+      cells[w].box.classList.toggle('on', w === sel);
+      cells[w].box.classList.toggle('follow', sel === 'before' && w === 'after' && tab === 'tf');
+    }
+    qa('.ed-tab').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
+    qa('.ed-panel').forEach((s) => s.classList.toggle('on', s.dataset.p === tab));
+    // 目元
+    q<HTMLInputElement>('[data-c="eyeOn"]').checked = blurOn;
+    q<HTMLButtonElement>('[data-a="eyeDel"]').disabled = selBlur < 0;
+    q('[data-a="eyeLink"]').setAttribute('aria-pressed', String(link));
+    const bl = work[sel].blurs;
+    const target = selBlur >= 0 ? bl[selBlur] : bl[0];
+    const eyeSize = q<HTMLInputElement>('[data-c="eyeSize"]');
+    const faceW = work[sel].shot.a.faceW || 1;
+    eyeSize.disabled = !target || (selBlur < 0 && !link);
+    if (target && document.activeElement !== eyeSize) eyeSize.value = String(target.rx / faceW);
+    q('[data-v="eye"]').textContent = target ? `${Math.round((target.rx / faceW) * 100)}` : '—';
+    // 色
+    q<HTMLInputElement>('[data-c="color"]').value = String(colorMatch);
+    q('[data-v="color"]').textContent = `${Math.round(colorMatch * 100)}%`;
+    el.classList.toggle('raw', raw);
+    qa('[data-hold]').forEach((b) => b.classList.toggle('on', raw));
+    // 重ね
+    q<HTMLInputElement>('[data-c="onionOn"]').checked = onion > 0;
+    q('[data-v="onionLabel"]').textContent = `${sel === 'before' ? 'BEFORE' : 'AFTER'}に${sel === 'before' ? 'AFTER' : 'BEFORE'}を重ねる`;
+    q<HTMLInputElement>('[data-c="onion"]').value = String(onionAlpha);
+    q<HTMLInputElement>('[data-c="onion"]').disabled = !onion;
+    q('[data-v="onion"]').textContent = `${Math.round(onionAlpha * 100)}%`;
+    q('[data-v="autoSel"]').textContent = sel === 'before' ? 'BEFORE' : 'AFTER';
+  };
+
+  const select = (w: Which) => {
+    if (w === sel) return;
+    sel = w;
+    selBlur = -1;
+    redraw();
+  };
+
+  // ---------- 写真の上の操作 ----------
+  const toCell = (w: Which, x: number, y: number) => {
+    const r = cells[w].cv.getBoundingClientRect();
+    return { x: ((x - r.left) / r.width) * CW, y: ((y - r.top) / r.height) * CH };
+  };
+  const pxScale = () => CW / cells[sel].cv.getBoundingClientRect().width;
+  const hit = (pt: { x: number; y: number }) => {
+    const M = tf(sel);
+    const s = scaleOf(M);
+    const bl = work[sel].blurs;
+    for (let i = bl.length - 1; i >= 0; i--) {
+      const e = bl[i];
+      const c = apply(M, e.cx, e.cy);
+      const rx = Math.max(22, e.rx * s * ctx.blurSize);
+      const ry = Math.max(22, e.ry * s * ctx.blurSize);
+      const dx = (pt.x - c.x) / rx;
+      const dy = (pt.y - c.y) / ry;
+      if (dx * dx + dy * dy <= 1) return i;
+    }
+    return -1;
+  };
+  /** 動かす対象のぼかし（左右連動なら全部） */
+  const blurTargets = (i: number) => (link ? work[sel].blurs.map((_, j) => j) : [i]);
+
+  const pts = new Map<number, { x: number; y: number }>();
+  let pinch: { d: number; ang: number; zoom: number; rot: number; r: { rx: number; ry: number }[] } | null = null;
+  let moved = false;
+  let downBlur = -1;
+  const two = () => {
+    const [a, b] = [...pts.values()];
+    return { d: Math.hypot(a.x - b.x, a.y - b.y), ang: (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI };
+  };
+  canvasBox.onpointerdown = (ev) => {
+    if (pts.size === 0) {
+      const box = (ev.target as Element).closest<HTMLElement>('.ed-cell');
+      if (box) select(box.dataset.w as Which);
+    }
+    canvasBox.setPointerCapture(ev.pointerId);
+    pts.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (pts.size === 1) {
+      moved = false;
+      downBlur = tab === 'eye' ? hit(toCell(sel, ev.clientX, ev.clientY)) : -1;
+      if (downBlur >= 0) selBlur = downBlur;
+      redraw(sel);
+    } else if (pts.size === 2) {
+      const t = two();
+      const bl = work[sel].blurs;
+      pinch = { ...t, zoom: adj().zoom, rot: adj().rot ?? 0, r: bl.map((e) => ({ rx: e.rx, ry: e.ry })) };
+      downBlur = -1;
+    }
+  };
+  canvasBox.onpointermove = (ev) => {
+    const prev = pts.get(ev.pointerId);
+    if (!prev) return;
+    const cur = { x: ev.clientX, y: ev.clientY };
+    pts.set(ev.pointerId, cur);
+    if (pts.size === 2 && pinch) {
+      const t = two();
+      const r = t.d / Math.max(1, pinch.d);
+      if (tab === 'eye' && selBlur >= 0) {
+        for (const j of blurTargets(selBlur)) {
+          const e = work[sel].blurs[j];
+          e.rx = pinch.r[j].rx * r;
+          e.ry = pinch.r[j].ry * r;
+        }
+      } else {
+        adj().zoom = clamp(pinch.zoom * r, 0.3, 6);
+        let da = t.ang - pinch.ang;
+        if (da > 180) da -= 360;
+        if (da < -180) da += 360;
+        adj().rot = clamp(Math.round((pinch.rot + da) * 10) / 10, -45, 45);
+      }
+      moved = true;
+      redraw(sel);
+      return;
+    }
+    if (pts.size !== 1) return;
+    const sc = pxScale();
+    const dx = (cur.x - prev.x) * sc;
+    const dy = (cur.y - prev.y) * sc;
+    if (Math.abs(dx) + Math.abs(dy) > 0.5) moved = true;
+    if (downBlur >= 0) {
+      const d = invDelta(tf(sel), dx, dy);
+      for (const j of blurTargets(downBlur)) {
+        work[sel].blurs[j].cx += d.x;
+        work[sel].blurs[j].cy += d.y;
+      }
+    } else {
+      adj().dx += dx / CW;
+      adj().dy += dy / CH;
+    }
+    redraw(sel);
+  };
+  const up = (ev: PointerEvent) => {
+    if (!pts.delete(ev.pointerId)) return;
+    if (pts.size < 2) pinch = null;
+    if (pts.size === 0) {
+      if (moved) commit();
+      else if (tab === 'eye' && downBlur < 0) selBlur = -1;
+      downBlur = -1;
+      redraw(sel);
+    }
+  };
+  canvasBox.onpointerup = up;
+  canvasBox.onpointercancel = up;
+
+  // ---------- ダイヤル（拡大・傾き） ----------
+  let dialStart: { x: number; v: number } | null = null;
+  let lastTap = 0;
+  dial.onpointerdown = (ev) => {
+    dial.setPointerCapture(ev.pointerId);
+    dialStart = { x: ev.clientX, v: sub === 'zoom' ? adj().zoom : adj().rot ?? 0 };
+    moved = false;
+  };
+  dial.onpointermove = (ev) => {
+    if (!dialStart) return;
+    const dx = ev.clientX - dialStart.x;
+    if (Math.abs(dx) > 2) moved = true;
+    if (sub === 'zoom') adj().zoom = clamp(dialStart.v * Math.exp(dx * 0.003), 0.3, 6);
+    else adj().rot = clamp(Math.round((dialStart.v + dx * 0.05) * 10) / 10, -45, 45);
+    redraw(sel);
+  };
+  dial.onpointerup = dial.onpointercancel = () => {
+    if (!dialStart) return;
+    dialStart = null;
+    const now = performance.now();
+    // 2回タップで元の値に戻す
+    if (!moved && now - lastTap < 350) {
+      if (sub === 'zoom') adj().zoom = 1;
+      else adj().rot = 0;
+      lastTap = 0;
+    } else lastTap = moved ? 0 : now;
+    commit();
+    redraw(sel);
+  };
+
+  // ---------- ボタン ----------
+  let subTap = 0;
+  qa<HTMLButtonElement>('.ed-sub').forEach((b) => {
+    b.onclick = () => {
+      const s = b.dataset.sub as Sub;
+      const now = performance.now();
+      // 選んでいる項目をもう一度すばやく押すと、その値だけ元に戻す
+      if (s === sub && now - subTap < 350) {
+        const a = adj();
+        if (s === 'move') (a.dx = 0), (a.dy = 0);
+        else if (s === 'zoom') a.zoom = 1;
+        else a.rot = 0;
+        commit();
+        subTap = 0;
+      } else subTap = now;
+      sub = s;
+      redraw(sel);
+    };
+  });
+  qa<HTMLButtonElement>('[data-n]').forEach((b) => {
+    b.onclick = () => {
+      const [x, y] = b.dataset.n!.split(',').map(Number);
+      adj().dx += x * 0.005;
+      adj().dy += y * 0.005;
+      commit();
+      redraw(sel);
+    };
+  });
+  qa<HTMLButtonElement>('.ed-tab').forEach((b) => {
+    b.onclick = () => {
+      tab = b.dataset.tab as Tab;
+      selBlur = -1;
+      redraw();
+    };
+  });
+  // iPad 横では全部のパネルが見えている。触ったパネルを「いま使っている道具」にする
+  qa<HTMLElement>('.ed-panel').forEach((s) => {
+    s.addEventListener('pointerdown', () => {
+      const t = s.dataset.p as Tab;
+      if (t !== tab) {
+        tab = t;
+        redraw();
+      }
+    });
+  });
+
+  const hold = (on: boolean) => {
+    if (raw === on) return;
+    raw = on;
+    redraw();
+  };
+  qa<HTMLButtonElement>('[data-hold]').forEach((b) => {
+    b.onpointerdown = (e) => {
+      e.preventDefault();
+      b.setPointerCapture(e.pointerId);
+      hold(true);
+    };
+    b.onpointerup = b.onpointercancel = b.onlostpointercapture = () => hold(false);
+    b.oncontextmenu = (e) => e.preventDefault();
+  });
+
+  q<HTMLInputElement>('[data-c="eyeOn"]').onchange = (e) => {
+    blurOn = (e.target as HTMLInputElement).checked;
+    redraw();
+  };
+  q('[data-a="eyeAdd"]').onclick = () => {
+    const M = tf(sel);
+    const det = M[0] * M[3] - M[1] * M[2];
+    const qx = CW / 2 - M[4];
+    const qy = CH * 0.4 - M[5];
+    const fw2 = work[sel].shot.a.faceW;
+    const e: Ellipse = { cx: (M[3] * qx - M[2] * qy) / det, cy: (-M[1] * qx + M[0] * qy) / det, rx: fw2 * 0.16, ry: fw2 * 0.14 };
+    work[sel].blurs.push(e);
+    selBlur = work[sel].blurs.length - 1;
+    link = false;
+    blurOn = true;
+    commit();
+  };
+  q('[data-a="eyeDel"]').onclick = () => {
+    if (selBlur < 0) return;
+    work[sel].blurs.splice(selBlur, 1);
+    selBlur = -1;
+    commit();
+  };
+  q('[data-a="eyeLink"]').onclick = () => {
+    link = !link;
+    redraw(sel);
+  };
+  const eyeSize = q<HTMLInputElement>('[data-c="eyeSize"]');
+  eyeSize.oninput = () => {
+    const bl = work[sel].blurs;
+    if (!bl.length) return;
+    const rx = Number(eyeSize.value) * (work[sel].shot.a.faceW || 1);
+    const idx = selBlur >= 0 ? blurTargets(selBlur) : link ? bl.map((_, j) => j) : [];
+    for (const j of idx) {
+      const e = bl[j];
+      const ratio = e.ry / Math.max(1e-6, e.rx);
+      e.rx = rx;
+      e.ry = rx * ratio;
+    }
+    redraw(sel);
+  };
+  eyeSize.onchange = commit;
+
+  const colorIn = q<HTMLInputElement>('[data-c="color"]');
+  colorIn.oninput = () => {
+    colorMatch = Number(colorIn.value);
+    redraw();
+  };
+  colorIn.onchange = () => ctx.setColorMatch(colorMatch);
+
+  q<HTMLInputElement>('[data-c="onionOn"]').onchange = (e) => {
+    onion = (e.target as HTMLInputElement).checked ? 1 : 0;
+    redraw();
+  };
+  const onionIn = q<HTMLInputElement>('[data-c="onion"]');
+  onionIn.oninput = () => {
+    onionAlpha = Number(onionIn.value);
+    redraw();
+  };
+
+  const reset = (w: Which) => {
+    work[w].adj[layout] = { ...NO_ADJUST };
+    work[w].blurs = work[w].shot.a.eyes.map((e) => ({ ...e }));
+  };
+  q('[data-a="autoSel"]').onclick = () => {
+    reset(sel);
+    selBlur = -1;
+    commit();
+  };
+  q('[data-a="autoAll"]').onclick = () => {
+    reset('before');
+    reset('after');
+    selBlur = -1;
+    commit();
+  };
+
+  q('[data-a="undo"]').onclick = () => {
+    if (hi > 0) restore(hist[--hi]);
+  };
+  q('[data-a="redo"]').onclick = () => {
+    if (hi < hist.length - 1) restore(hist[++hi]);
+  };
+  q('[data-a="cancel"]').onclick = () => {
+    if (colorMatch !== color0) ctx.setColorMatch(color0);
+    ctx.onCancel();
+  };
+  q('[data-a="done"]').onclick = () => {
+    if (colorMatch !== color0) ctx.setColorMatch(colorMatch);
+    ctx.onDone({ before: work.before, after: work.after, blurOn });
+  };
+
+  draw();
+}
