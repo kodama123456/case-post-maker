@@ -4,8 +4,6 @@ export interface Settings {
   colorMatch: number;
   blackBg: boolean;
   labels: boolean;
-  /** Dropbox で探す医師のフォルダ */
-  doctor: string;
 }
 
 export const DEFAULTS: Settings = {
@@ -14,7 +12,6 @@ export const DEFAULTS: Settings = {
   colorMatch: 1,
   blackBg: true,
   labels: true,
-  doctor: '守屋',
 };
 
 const KEY = 'case-post-maker-settings-v1';

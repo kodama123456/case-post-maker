@@ -258,10 +258,8 @@ function showDropbox(error = '') {
     $('#login').onclick = () => dbx.login().catch((e) => showDropbox(String(e.message ?? e)));
     return;
   }
-  app.append(h(`<div class="list"><div class="row">医師<div class="seg" id="doctor">${dbx.DOCTORS.map(
-    (d) => `<button data-d="${d.name}" class="${settings.doctor === d.name ? 'on' : ''}">${d.name}</button>`,
-  ).join('')}</div></div><div class="row col"><div>カルテ番号 または 名前（カナ）</div>
-    <input id="q" inputmode="search" enterkeyhint="search" autocomplete="off" value="${esc(dbxQuery)}" placeholder="23047 / イガラシ"></div></div>`));
+  app.append(h(`<div class="list"><div class="row col"><div>カルテ番号（ID）</div>
+    <input id="q" inputmode="numeric" pattern="[0-9]*" enterkeyhint="search" autocomplete="off" value="${esc(dbxQuery)}" placeholder="18561"></div></div>`));
   const results = h(`<div></div>`);
   app.append(results);
   const q = $<HTMLInputElement>('#q');
@@ -270,8 +268,8 @@ function showDropbox(error = '') {
     if (!patients) return;
     const hits = dbx.searchPatients(patients, dbxQuery);
     results.replaceChildren();
-    if (!dbxQuery.trim()) return results.append(h(`<p class="note">${esc(settings.doctor)}先生のフォルダに ${patients.length} 人の症例があります。</p>`));
-    if (!hits.length) return results.append(h(`<p class="note">見つかりません。</p>`));
+    if (!dbxQuery.trim()) return results.append(h(`<p class="note">${dbx.DOCTOR.name}先生のフォルダに ${patients.length} 人の症例があります。</p>`));
+    if (!hits.length) return results.append(h(`<p class="note">このカルテ番号の症例フォルダは見つかりません。</p>`));
     const list = h(`<div class="list"></div>`);
     for (const p of hits.slice(0, 30)) {
       const row = h(`<button class="row dbxrow"><div><b>${esc(p.kana)}</b>　${p.karte}<span class="sub">（${esc(p.doctor)}${p.fullFace ? '・全顔' : ''}）</span>
@@ -286,17 +284,8 @@ function showDropbox(error = '') {
     render();
   };
   results.append(h(`<p class="note">症例フォルダを読み込み中…</p>`));
-  $('#doctor')
-    .querySelectorAll<HTMLButtonElement>('button')
-    .forEach((b) => {
-      b.onclick = () => {
-        settings.doctor = b.dataset.d!;
-        saveSettings(settings);
-        showDropbox();
-      };
-    });
   dbx
-    .allPatients(settings.doctor)
+    .allPatients()
     .then((list) => {
       patients = list;
       if (screen === 'dropbox') render();

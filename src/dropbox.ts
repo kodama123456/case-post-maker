@@ -7,11 +7,8 @@ const KEY = 'case-post-maker-dropbox-v2';
 /** このアプリが求める権限（読み取りのみ。Dropbox 上の写真を変更・削除できない） */
 const SCOPES = 'account_info.read files.metadata.read files.content.read';
 const VERIFIER = 'case-post-maker-dropbox-verifier';
-/** 医師ごとの症例写真フォルダ（先頭が初期値）。将来ほかの医師が使うときはここに追加する */
-export const DOCTORS = [
-  { name: '守屋', dir: '/症例写真/守屋' },
-  { name: '鉄', dir: '/症例写真/鉄' },
-];
+/** 検索する症例写真フォルダ（守屋先生）。将来ほかの医師が使うときはここを医師ごとに切り替える */
+export const DOCTOR = { name: '守屋', dir: '/症例写真/守屋' };
 const IMG = /\.(jpe?g|heic|png)$/i;
 
 export interface Entry {
@@ -210,27 +207,24 @@ export function parsePatient(e: Entry, doctor: string): Patient | null {
   };
 }
 
-const patientCache = new Map<string, Patient[]>();
-/** 選んだ医師のフォルダにある患者の一覧 */
-export async function allPatients(doctor: string): Promise<Patient[]> {
-  let list = patientCache.get(doctor);
-  if (!list) {
-    const d = DOCTORS.find((x) => x.name === doctor) ?? DOCTORS[0];
-    list = (await listFolder(d.dir)).map((e) => parsePatient(e, d.name)).filter((p): p is Patient => !!p);
-    patientCache.set(doctor, list);
+let patientCache: Patient[] | null = null;
+/** 守屋先生のフォルダにある患者の一覧 */
+export async function allPatients(): Promise<Patient[]> {
+  if (!patientCache) {
+    patientCache = (await listFolder(DOCTOR.dir))
+      .map((e) => parsePatient(e, DOCTOR.name))
+      .filter((p): p is Patient => !!p);
   }
-  return list;
+  return patientCache;
 }
 
-const toKata = (s: string) => s.replace(/[ぁ-ゖ]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0x60));
-const norm = (s: string) => toKata(s.normalize('NFKC')).replace(/[\s　]/g, '').toLowerCase();
-
-/** カルテ番号（数字）またはカナ名で検索 */
+/** カルテ番号（ID）で検索。完全一致を先頭に、3桁以上なら前方一致も候補に出す */
 export function searchPatients(list: Patient[], q: string): Patient[] {
-  const n = norm(q);
+  const n = q.normalize('NFKC').replace(/\D/g, '');
   if (!n) return [];
-  if (/^\d+$/.test(n)) return list.filter((p) => p.karte === n || (n.length >= 3 && p.karte.startsWith(n)));
-  return list.filter((p) => norm(p.kana).includes(n));
+  const exact = list.filter((p) => p.karte === n);
+  const prefix = n.length >= 3 ? list.filter((p) => p.karte !== n && p.karte.startsWith(n)) : [];
+  return [...exact, ...prefix];
 }
 
 export interface Session {
