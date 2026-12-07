@@ -15,6 +15,7 @@ import { PROGRESS_OPTIONS, afterLabel, buildPrompt, progressText, type Progress,
 import { loadSettings, saveSettings } from './settings';
 import * as dbx from './dropbox';
 import { openEditor } from './editor';
+import { icon } from './icons';
 
 const BASE = import.meta.env.BASE_URL;
 const app = document.getElementById('app')!;
@@ -158,63 +159,87 @@ function thumb(shot: Shot, size = 120) {
   return c;
 }
 
+// ---------- 共通の部品（暗い作業台のデザイン） ----------
+const STEPS = ['写真', 'ペア', '書き出し', '依頼文'];
+/** 上部の細い進捗バー（今どこにいるか） */
+const prog = (n: number) =>
+  `<div class="prog" aria-label="手順 ${n + 1} / ${STEPS.length}：${STEPS[n]}">${STEPS.map(
+    (_, i) => `<i class="${i < n ? 'd' : i === n ? 'c' : ''}"></i>`,
+  ).join('')}<span>${STEPS[n]}</span></div>`;
+/** 上部のバー。left / right はボタンの HTML */
+const topBar = (left: string, title: string, right = '') =>
+  `<header class="top"><div class="top-l">${left}</div><div class="title">${title}</div><div class="top-r">${right}</div></header>`;
+const backBtn = (label: string) => `<button class="ib" id="back" aria-label="${label}">${icon('back', 24)}</button>`;
+const alertBox = (msg: string) => `<p class="alert">${icon('warn', 18)}<span>${esc(msg)}</span></p>`;
+const setScreenClass = (s: string) => (app.dataset.screen = s);
+
 // ---------- 画面1: 写真を選ぶ ----------
 function showHome() {
   screen = 'home';
+  setScreenClass('home');
   const count = (list: Shot[]) => {
     const by = new Map<Angle, number>();
     for (const s of list) by.set(s.angle, (by.get(s.angle) ?? 0) + 1);
     return ANGLES.filter((a) => by.get(a))
       .map((a) => `${ANGLE_LABEL[a]} ${by.get(a)}`)
-      .join('、');
+      .join('・');
   };
-  const status =
-    modelsState === 'loading'
-      ? '準備中…（初回のみ少し時間がかかります）'
-      : modelsState === 'error'
-        ? '⚠️ 解析の準備に失敗しました。ネットにつないで再読み込みしてください。'
-        : '';
+  const has = before.length > 0 || after.length > 0;
   app.replaceChildren(
-    h(`<div class="bar"><div class="side"></div><div class="title">症例投稿メーカー</div>
-      <div class="side r"><button class="link ${before.length || after.length ? '' : 'hidden'}" id="reset">やり直す</button></div></div>`),
+    h(topBar('', '症例投稿メーカー', `<button class="ib ${has ? '' : 'hidden'}" id="reset" aria-label="やり直す">${icon('refresh')}</button>`)),
+    h(prog(0)),
   );
-  if (status) app.append(h(`<p class="note">${status}</p>`));
-  app.append(h(`<button class="btn ghost" id="fromDropbox" ${loading ? 'disabled' : ''}>Dropbox から患者を選ぶ</button>`));
-  const box = (side: 'before' | 'after', title: string, list: Shot[]) => {
+  if (modelsState === 'loading') app.append(h(`<p class="note busy">顔の解析を準備中…（初回のみ少し時間がかかります）</p>`));
+  if (modelsState === 'error') app.append(h(alertBox('解析の準備に失敗しました。ネットにつないで再読み込みしてください。')));
+  app.append(
+    h(`<button class="card dbx" id="fromDropbox" ${loading ? 'disabled' : ''}>
+      <span class="dbx-ic">${icon('folder', 26)}</span>
+      <span class="dbx-t"><b>Dropbox から患者を選ぶ</b><small>カルテ番号で症例写真フォルダを探す</small></span>${icon('chev', 18)}</button>`),
+  );
+  const lane = (side: 'before' | 'after', badge: string, title: string, list: Shot[]) => {
     const busy = loading?.side === side;
-    const el = h(`<div class="list"><div class="row"><b>${title}</b>
-        <button class="btn small" id="pick-${side}" ${loading ? 'disabled' : ''}>写真を選ぶ</button></div>
-      <div class="row col"><div class="note">${
-        busy
-          ? `解析中… ${loading!.done} / ${loading!.total} 枚`
-          : list.length
-            ? `${list.length} 枚：${count(list) || '—'}`
-            : 'まだ選んでいません（複数枚まとめて選べます）'
-      }</div><div class="thumbs"></div></div></div>`);
+    const el = h(`<section class="card lane">
+      <div class="lane-h"><i class="badge">${badge}</i><b>${title}</b>
+        <span class="note">${busy ? `解析中… ${loading!.done} / ${loading!.total} 枚` : list.length ? `${list.length}枚　${count(list) || '—'}` : ''}</span>
+        <button class="ib add" id="pick-${side}" aria-label="${title}の写真を選ぶ" ${loading ? 'disabled' : ''}>${icon('plus')}</button></div>
+      <div class="thumbs"></div></section>`);
     const th = $('.thumbs', el);
-    list.slice(0, 40).forEach((s) => th.append(thumb(s, 64)));
+    if (!list.length && !busy)
+      th.append(h(`<button class="empty" data-pick="${side}" ${loading ? 'disabled' : ''}>${icon('photos', 24)}<span>写真を選ぶ（まとめて選べます）</span></button>`));
+    list.slice(0, 40).forEach((s) => th.append(thumb(s, 120)));
     return el;
   };
-  app.append(box('before', '① 術前の写真', before));
-  const ab = box('after', '② 術後の写真', after);
-  const sel = h(`<div class="row">経過<select id="progress">${PROGRESS_OPTIONS.map(
-    (o) => `<option value="${o.value}" ${o.value === progress ? 'selected' : ''}>${o.label}</option>`,
-  ).join('')}</select></div>`);
-  ab.append(sel);
-  app.append(ab);
-  app.append(h(`<div class="spacer"></div>`));
-  app.append(
-    h(`<button class="btn" id="go" ${before.length && after.length && !loading ? '' : 'disabled'}>③ 角度ごとにペアを作る</button>`),
+  app.append(lane('before', 'B', '術前', before));
+  const ab = lane('after', 'A', '術後', after);
+  ab.append(
+    h(`<div class="lane-f"><span class="note">経過</span><div class="chips" id="progress">${PROGRESS_OPTIONS.map(
+      (o) => `<button class="chip ${o.value === progress ? 'on' : ''}" data-v="${o.value}">${o.label}</button>`,
+    ).join('')}</div></div>`),
   );
-  app.append(h(`<button class="btn ghost" id="toPrompt">タイトル・キャプションの依頼文を作る</button>`));
-  app.append(h(`<p class="note">写真はこの端末の中だけで処理し、外部には送信しません。</p>`));
+  app.append(ab);
+  app.append(h(`<p class="note center">${icon('lock', 14)}写真はこの端末の中だけで処理し、外部には送信しません。</p>`));
+  app.append(
+    h(`<div class="foot">
+      <button class="btn" id="go" ${before.length && after.length && !loading ? '' : 'disabled'}>方向ごとのペアを作る ${icon('chev', 18)}</button>
+      <button class="btn ghost" id="toPrompt">${icon('copy', 18)}依頼文だけ作る</button></div>`),
+  );
 
-  $('#pick-before').onclick = async () => addFiles('before', await pickFiles());
-  $('#pick-after').onclick = async () => addFiles('after', await pickFiles());
-  $<HTMLSelectElement>('#progress').onchange = (e) => {
-    progress = (e.target as HTMLSelectElement).value as Progress;
-    prompt.progress = progressText(progress);
-  };
+  // 選んでいる経過が見えるように横スクロールを合わせる
+  const onChip = $('#progress .chip.on');
+  if (onChip) $('#progress').scrollLeft = onChip.offsetLeft - 40;
+  const pick = (side: 'before' | 'after') => async () => addFiles(side, await pickFiles());
+  $('#pick-before').onclick = pick('before');
+  $('#pick-after').onclick = pick('after');
+  app.querySelectorAll<HTMLButtonElement>('[data-pick]').forEach((b) => (b.onclick = pick(b.dataset.pick as 'before' | 'after')));
+  $('#progress')
+    .querySelectorAll<HTMLButtonElement>('.chip')
+    .forEach((b) => {
+      b.onclick = () => {
+        progress = b.dataset.v as Progress;
+        prompt.progress = progressText(progress);
+        $('#progress').querySelectorAll('.chip').forEach((x) => x.classList.toggle('on', x === b));
+      };
+    });
   $('#reset').onclick = () => {
     if (!confirm('選んだ写真をすべて外して、最初からやり直しますか？')) return;
     before.length = 0;
@@ -235,11 +260,12 @@ let dbxQuery = '';
 
 function showDropbox(error = '') {
   screen = 'dropbox';
+  setScreenClass('dropbox');
   app.replaceChildren(
-    h(`<div class="bar"><div class="side"><button class="link" id="back">‹ 戻る</button></div><div class="title">Dropbox</div>
-      <div class="side r"><button class="link ${dbx.isLoggedIn() ? '' : 'hidden'}" id="logout">ログアウト</button></div></div>`),
+    h(topBar(backBtn('戻る'), 'Dropbox', `<button class="ib ${dbx.isLoggedIn() ? '' : 'hidden'}" id="logout" aria-label="ログアウト">${icon('logout')}</button>`)),
+    h(prog(0)),
   );
-  if (error) app.append(h(`<p class="note">⚠️ ${esc(error)}</p>`));
+  if (error) app.append(h(alertBox(error)));
   $('#back').onclick = showHome;
   $('#logout').onclick = () => {
     if (!confirm('この端末の Dropbox ログインを解除しますか？')) return;
@@ -247,14 +273,19 @@ function showDropbox(error = '') {
     showDropbox();
   };
   if (!dbx.isLoggedIn()) {
-    app.append(h(`<p class="note">Dropbox の症例写真フォルダから、術前・術後の写真をまとめて読み込みます。最初に一度だけ Dropbox へのログインが必要です。</p>`));
-    app.append(h(`<button class="btn" id="login">Dropbox にログイン</button>`));
+    app.append(
+      h(`<section class="card hero"><span class="dbx-ic big">${icon('folder', 34)}</span>
+        <p>Dropbox の症例写真フォルダから、術前・術後の写真をまとめて読み込みます。最初に一度だけログインが必要です。</p>
+        <button class="btn" id="login">Dropbox にログイン</button></section>`),
+    );
     $('#login').onclick = () => dbx.login().catch((e) => showDropbox(String(e.message ?? e)));
     return;
   }
-  app.append(h(`<div class="list"><div class="row col"><div>カルテ番号（ID）</div>
-    <input id="q" inputmode="numeric" pattern="[0-9]*" enterkeyhint="search" autocomplete="off" value="${esc(dbxQuery)}" placeholder="18561"></div></div>`));
-  const results = h(`<div></div>`);
+  app.append(
+    h(`<label class="search">${icon('search', 20)}<input id="q" inputmode="numeric" pattern="[0-9]*" enterkeyhint="search" autocomplete="off"
+      value="${esc(dbxQuery)}" placeholder="カルテ番号" aria-label="カルテ番号"></label>`),
+  );
+  const results = h(`<div class="results"></div>`);
   app.append(results);
   const q = $<HTMLInputElement>('#q');
   let timer = 0;
@@ -263,7 +294,7 @@ function showDropbox(error = '') {
     const id = dbxQuery.normalize('NFKC').replace(/\D/g, '');
     results.replaceChildren();
     if (id.length < 2) return results.append(h(`<p class="note">カルテ番号を入れると、症例写真フォルダ（全医師）から探します。</p>`));
-    results.append(h(`<p class="note">検索中…</p>`));
+    results.append(h(`<p class="note busy">検索中…</p>`));
     const my = ++seqNo;
     let hits: dbx.Patient[];
     try {
@@ -277,8 +308,10 @@ function showDropbox(error = '') {
     if (!hits.length) return results.append(h(`<p class="note">カルテ番号 ${esc(id)} の症例フォルダは見つかりません。</p>`));
     const list = h(`<div class="list"></div>`);
     for (const p of hits.slice(0, 30)) {
-      const row = h(`<button class="row dbxrow"><div><b>${esc(p.kana)}</b>　${p.karte}<span class="sub">（${esc(p.doctor || '—')}${p.fullFace ? '・全顔' : ''}）</span>
-        <div class="sub">${esc(p.procedures || '—')}</div></div><span>›</span></button>`);
+      const row = h(`<button class="prow">
+        <span class="av">${esc(p.kana.slice(0, 1) || '?')}</span>
+        <span class="prow-t"><b>${esc(p.kana)}</b><small><span class="mono">${p.karte}</span>　${esc(p.doctor || '—')}${p.fullFace ? '・全顔' : ''}</small>
+          <small>${esc(p.procedures || '—')}</small></span>${icon('chev', 18)}</button>`);
       row.onclick = () => showPatient(p);
       list.append(row);
     }
@@ -294,17 +327,20 @@ function showDropbox(error = '') {
 }
 
 async function showPatient(p: dbx.Patient) {
+  setScreenClass('patient');
   app.replaceChildren(
-    h(`<div class="bar"><div class="side"><button class="link" id="back">‹ 検索</button></div><div class="title">${esc(p.kana)}</div><div class="side r"></div></div>`),
-    h(`<p class="note">${p.karte}（${esc(p.doctor)}）${esc(p.procedures)}</p>`),
-    h(`<p class="note" id="st">フォルダを確認中…</p>`),
+    h(topBar(backBtn('検索に戻る'), esc(p.kana))),
+    h(prog(0)),
+    h(`<section class="card pinfo"><span class="mono kno">${p.karte}</span><span>${esc(p.doctor || '—')}${p.fullFace ? '・全顔' : ''}</span>
+      <small>${esc(p.procedures || '—')}</small></section>`),
+    h(`<p class="note busy" id="st">フォルダを確認中…</p>`),
   );
   $('#back').onclick = () => showDropbox();
   let list: dbx.Session[];
   try {
     list = await dbx.sessions(p);
   } catch (e) {
-    $('#st').textContent = '⚠️ ' + String((e as Error).message ?? e);
+    $('#st').replaceWith(h(alertBox(String((e as Error).message ?? e))));
     return;
   }
   if (!list.length) {
@@ -314,19 +350,33 @@ async function showPatient(p: dbx.Patient) {
   $('#st').remove();
   let bi = Math.max(0, list.findIndex(dbx.isBefore));
   let ai = list.length - 1 === bi ? -1 : list.length - 1;
-  const opt = (sel: number) =>
-    list.map((s, i) => `<option value="${i}" ${i === sel ? 'selected' : ''}>${esc(s.name)}（${s.files.length}枚）</option>`).join('');
+  const chips = (id: string, sel: number, none: boolean) =>
+    `<div class="chips wrap" id="${id}">${none ? `<button class="chip ${sel < 0 ? 'on' : ''}" data-i="-1">読み込まない</button>` : ''}${list
+      .map((s, i) => `<button class="chip ${i === sel ? 'on' : ''}" data-i="${i}">${esc(s.name)}<small>${s.files.length}枚</small></button>`)
+      .join('')}</div>`;
   app.append(
-    h(`<div class="list">
-    <div class="row">① 術前<select id="sb">${opt(bi)}</select></div>
-    <div class="row">② 術後<select id="sa"><option value="-1" ${ai < 0 ? 'selected' : ''}>読み込まない</option>${opt(ai)}</select></div></div>`),
+    h(`<section class="card lane"><div class="lane-h"><i class="badge">B</i><b>術前</b></div>${chips('sb', bi, false)}</section>`),
+    h(`<section class="card lane"><div class="lane-h"><i class="badge">A</i><b>術後</b></div>${chips('sa', ai, true)}</section>`),
+    h(`<p class="note">今選んでいる写真は外して、ここで選んだ写真に入れ替えます。術式・経過・全顔も依頼文に反映します。</p>`),
   );
   const go = h(`<button class="btn" id="load"></button>`);
-  app.append(go, h(`<p class="note">今選んでいる写真は外して、ここで選んだ写真に入れ替えます。術式・経過・全顔も依頼文に反映します。</p>`));
+  const foot = h(`<div class="foot"></div>`);
+  foot.append(go);
+  app.append(foot);
   const label = () => (go.textContent = `読み込む（術前 ${list[bi].files.length}枚${ai >= 0 ? `・術後 ${list[ai].files.length}枚` : ''}）`);
   label();
-  $<HTMLSelectElement>('#sb').onchange = (e) => ((bi = +(e.target as HTMLSelectElement).value), label());
-  $<HTMLSelectElement>('#sa').onchange = (e) => ((ai = +(e.target as HTMLSelectElement).value), label());
+  const bind = (id: string, set: (i: number) => void) =>
+    $(`#${id}`)
+      .querySelectorAll<HTMLButtonElement>('.chip')
+      .forEach((b) => {
+        b.onclick = () => {
+          set(Number(b.dataset.i));
+          $(`#${id}`).querySelectorAll('.chip').forEach((x) => x.classList.toggle('on', x === b));
+          label();
+        };
+      });
+  bind('sb', (i) => (bi = i));
+  bind('sa', (i) => (ai = i));
   go.onclick = () => loadFromDropbox(p, list[bi], ai >= 0 ? list[ai] : null);
 }
 
@@ -383,47 +433,55 @@ function buildPairs() {
 }
 
 // ---------- 画面2: ペアの一覧 ----------
+const layoutSeg = (id: string, on: (k: Layout) => boolean, attr: string) =>
+  `<div class="seg" ${id ? `id="${id}"` : ''} role="group" aria-label="並び">${(Object.keys(LAYOUT) as Layout[])
+    .map(
+      (k) =>
+        `<button ${attr}="${k}" class="${on(k) ? 'on' : ''}" aria-label="${LAYOUT[k].label}">${icon(k, 18)}<span>${k === 'lr' ? '左右' : '上下'}</span></button>`,
+    )
+    .join('')}</div>`;
+
 function showPairs() {
   screen = 'pairs';
+  setScreenClass('pairs');
   app.replaceChildren(
-    h(`<div class="bar"><div class="side"><button class="link" id="back">‹ 写真</button></div>
-      <div class="title">ペアの確認</div><div class="side r"></div></div>`),
+    h(topBar(backBtn('写真に戻る'), 'ペア<small id="cnt"></small>', `<button class="ib" id="toPrompt" aria-label="依頼文を作る">${icon('copy')}</button>`)),
+    h(prog(1)),
+    h(`<div class="pairbar"><span class="note">並び（全部まとめて）</span>${layoutSeg('layout', (k) => pairs.length > 0 && pairs.every((p) => p.layout === k), 'data-l')}</div>`),
   );
-  app.append(
-    h(`<div class="list">
-      <div class="row">並び（全部まとめて）<div class="seg" id="layout">${(Object.keys(LAYOUT) as Layout[])
-        .map((k) => `<button data-l="${k}" class="${pairs.length && pairs.every((p) => p.layout === k) ? 'on' : ''}">${k === 'lr' ? '左右' : '上下'}</button>`)
-        .join('')}</div></div>
-      <div class="row">目元ぼかし<label class="switch"><input type="checkbox" id="blur" ${blurOn ? 'checked' : ''}><span></span></label></div>
-      <div class="row col"><div>色合わせ（暗い方を明るい方へ） <span class="note" id="vColor"></span></div>
-        <input type="range" id="color" min="0" max="1" step="0.1" value="${settings.colorMatch}"></div>
-      <div class="row">背景を真っ黒に<label class="switch"><input type="checkbox" id="black" ${settings.blackBg ? 'checked' : ''}><span></span></label></div>
-      <div class="row">BEFORE / AFTER の表記<label class="switch"><input type="checkbox" id="labels" ${settings.labels ? 'checked' : ''}><span></span></label></div>
-    </div>`),
-  );
-  $('#vColor').textContent = `${Math.round(settings.colorMatch * 100)}%`;
-
-  const listEl = h(`<div></div>`);
+  const listEl = h(`<div class="posts"></div>`);
   app.append(listEl);
+  const fixEl = h(`<div></div>`);
+  app.append(fixEl);
+  const exp = h(`<div class="foot"><button class="btn" id="export">${icon('share', 18)}<span id="nUse"></span></button></div>`);
+  app.append(exp);
+  const updateCount = () => {
+    const n = pairs.filter((p) => p.use).length;
+    $('#cnt').textContent = `${n} / ${pairs.length}`;
+    $('#nUse').textContent = n ? `書き出す（${n}枚）` : '書き出すペアを選んでください';
+    $<HTMLButtonElement>('#export').disabled = !n;
+  };
+
   const drawList = () => {
     listEl.replaceChildren();
-    if (!pairs.length) listEl.append(h(`<p class="note">同じ角度の術前・術後がそろった写真がありません。下の「分類を直す」で角度を変えてください。</p>`));
+    if (!pairs.length) listEl.append(h(`<p class="note">同じ方向の術前・術後がそろった写真がありません。下の「分類を直す」で方向を変えてください。</p>`));
     pairs.forEach((p, i) => {
-      const card = h(`<div class="card">
-        <div class="row"><label class="check"><input type="checkbox" ${p.use ? 'checked' : ''}>
+      const card = h(`<article class="post ${p.use ? '' : 'off'}">
+        <div class="post-h">
+          <button class="ck" aria-pressed="${p.use}" aria-label="書き出しに使う">${icon('check', 16)}</button>
           <select class="anglesel" aria-label="方向">${ANGLES.map(
             (g) => `<option value="${g}" ${g === p.angle ? 'selected' : ''}>${ANGLE_LABEL[g]}</option>`,
-          ).join('')}</select></label>
-          <div class="seg pairlayout" aria-label="並び">${(Object.keys(LAYOUT) as Layout[])
-            .map((k) => `<button data-pl="${k}" class="${p.layout === k ? 'on' : ''}">${k === 'lr' ? '左右' : '上下'}</button>`)
-            .join('')}</div></div>
-        <div class="row sub"><span class="note">${LAYOUT[p.layout].label}・${diffNote(p)}</span></div>
-        <div class="preview"></div>
-        <button class="cmp" data-act="c">押している間、色補正なしで表示</button>
-        <div class="btns3">
-          <button class="btn ghost" data-act="b">術前を変える</button>
-          <button class="btn ghost" data-act="a">術後を変える</button>
-          <button class="btn ghost" data-act="e">位置・ぼかし</button></div></div>`);
+          ).join('')}</select>
+          ${layoutSeg('', (k) => p.layout === k, 'data-pl')}
+        </div>
+        <button class="preview" data-act="e" aria-label="位置・ぼかしを調整"></button>
+        <div class="post-f">
+          <button class="ib sm" data-act="b" aria-label="術前の写真を選び直す"><b>B</b>${icon('swap', 16)}</button>
+          <button class="ib sm" data-act="a" aria-label="術後の写真を選び直す"><b>A</b>${icon('swap', 16)}</button>
+          <button class="ib sm cmp" data-act="c" aria-label="押している間、色補正なしで表示">${icon('compare', 20)}</button>
+          <span class="note diff">${diffNote(p)}</span>
+          <button class="pill" data-act="e">${icon('sliders', 16)}調整</button>
+        </div></article>`);
       const prev = $('.preview', card);
       prev.append(renderPair(p, p.layout, opts(), 0.4));
       const cmp = $<HTMLButtonElement>('.cmp', card);
@@ -438,7 +496,14 @@ function showPairs() {
         showRaw(true);
       };
       cmp.onpointerup = cmp.onpointerleave = cmp.onpointercancel = () => cmp.classList.contains('on') && showRaw(false);
-      $<HTMLInputElement>('input', card).onchange = (e) => (p.use = (e.target as HTMLInputElement).checked);
+      cmp.oncontextmenu = (e) => e.preventDefault();
+      const ck = $<HTMLButtonElement>('.ck', card);
+      ck.onclick = () => {
+        p.use = !p.use;
+        ck.setAttribute('aria-pressed', String(p.use));
+        card.classList.toggle('off', !p.use);
+        updateCount();
+      };
       // 並び（左右／上下）をこのペアだけ変える
       card.querySelectorAll<HTMLButtonElement>('button[data-pl]').forEach((b) => {
         b.onclick = () => {
@@ -466,65 +531,106 @@ function showPairs() {
     const unpaired = [...before.map((s) => ['術前', s] as const), ...after.map((s) => ['術後', s] as const)].filter(
       ([, s]) => !pairs.some((p) => p.before.shot === s || p.after.shot === s),
     );
-    const fix = h(`<details class="list fix"><summary class="row">分類を直す（ペアに使っていない写真 ${unpaired.length} 枚）</summary></details>`);
-    unpaired.forEach(([lab, s]) => {
-      const row = h(`<div class="row"><span class="tag">${lab}</span><select>${ANGLES.map(
-        (a) => `<option value="${a}" ${a === s.angle ? 'selected' : ''}>${ANGLE_LABEL[a]}</option>`,
-      ).join('')}</select></div>`);
-      row.prepend(thumb(s, 56));
-      $<HTMLSelectElement>('select', row).onchange = (e) => {
-        s.angle = (e.target as HTMLSelectElement).value as Angle;
-        const keep = pairs;
-        buildPairs();
-        // 既存ペアの調整は引き継ぐ
-        for (const p of pairs) {
-          const old = keep.find((k) => k.angle === p.angle);
-          if (old && old.before.shot === p.before.shot && old.after.shot === p.after.shot) Object.assign(p, old);
-        }
-        drawList();
-      };
-      fix.append(row);
-    });
-    listEl.append(fix);
+    fixEl.replaceChildren();
+    if (unpaired.length) {
+      const fix = h(`<details class="card fix"><summary>${icon('photos', 18)}分類を直す<span class="note">ペアに使っていない写真 ${unpaired.length} 枚</span></summary></details>`);
+      unpaired.forEach(([lab, s]) => {
+        const row = h(`<div class="fixrow"><span class="badge sm">${lab === '術前' ? 'B' : 'A'}</span><select aria-label="方向">${ANGLES.map(
+          (a) => `<option value="${a}" ${a === s.angle ? 'selected' : ''}>${ANGLE_LABEL[a]}</option>`,
+        ).join('')}</select></div>`);
+        row.prepend(thumb(s, 56));
+        $<HTMLSelectElement>('select', row).onchange = (e) => {
+          s.angle = (e.target as HTMLSelectElement).value as Angle;
+          const keep = pairs;
+          buildPairs();
+          // 既存ペアの調整は引き継ぐ
+          for (const p of pairs) {
+            const old = keep.find((k) => k.angle === p.angle);
+            if (old && old.before.shot === p.before.shot && old.after.shot === p.after.shot) Object.assign(p, old);
+          }
+          drawList();
+        };
+        fix.append(row);
+      });
+      fixEl.append(fix);
+    }
+    updateCount();
   };
   drawList();
 
-  app.append(h(`<div class="spacer"></div>`));
-  app.append(h(`<button class="btn" id="export">チェックしたペアを書き出す</button>`));
-  app.append(h(`<button class="btn ghost" id="exportSingles">1枚ずつ書き出す（Canvaで個別に差し込む用）</button>`));
-  app.append(h(`<button class="btn ghost" id="toPrompt">タイトル・キャプションの依頼文を作る</button>`));
-
   $('#back').onclick = showHome;
-  $('#layout').querySelectorAll('button').forEach((b) => {
+  $('#layout')
+    .querySelectorAll<HTMLButtonElement>('button')
+    .forEach((b) => {
+      b.onclick = () => {
+        layout = b.dataset.l as Layout;
+        for (const p of pairs) p.layout = layout;
+        showPairs();
+      };
+    });
+  $('#export').onclick = showExportSheet;
+  $('#toPrompt').onclick = showPrompt;
+}
+
+/** 書き出しの設定（目元・表記・背景・色合わせ）をまとめたシート */
+function showExportSheet() {
+  const use = pairs.filter((p) => p.use);
+  if (!use.length) return;
+  const ov = h(`<div class="overlay sheet-wrap"><div class="sheet" role="dialog" aria-label="書き出し">
+    <div class="grab"></div>
+    <div class="sheet-h"><b>書き出し</b><span class="note">${use.length}枚</span>
+      <button class="ib" id="close" aria-label="閉じる">${icon('close')}</button></div>
+    ${prog(2)}
+    <div class="sheet-prev"></div>
+    <div class="chips tg">
+      <button class="chip tgl" data-t="blur">${icon('blur', 18)}目元ぼかし</button>
+      <button class="chip tgl" data-t="labels">${icon('text', 18)}BEFORE / AFTER</button>
+      <button class="chip tgl" data-t="black">${icon('bg', 18)}背景を黒に</button>
+    </div>
+    <label class="slrow">${icon('color', 18)}<span>色合わせ</span><input type="range" id="color" min="0" max="1" step="0.1" value="${settings.colorMatch}"><small id="vColor"></small></label>
+    <button class="btn" id="save">${icon('share', 18)}${use.length}枚を写真に保存</button>
+    <button class="btn ghost" id="singles">1枚ずつ書き出す（Canva で個別に差し込む用）</button>
+  </div></div>`);
+  document.body.append(ov);
+  const prev = $('.sheet-prev', ov);
+  const state: Record<string, () => boolean> = { blur: () => blurOn, labels: () => settings.labels, black: () => settings.blackBg };
+  const draw = () => {
+    prev.replaceChildren(renderPair(use[0], use[0].layout, opts(), 0.4));
+    ov.querySelectorAll<HTMLButtonElement>('.tgl').forEach((b) => b.setAttribute('aria-pressed', String(state[b.dataset.t!]())));
+    $('#vColor', ov).textContent = `${Math.round(settings.colorMatch * 100)}%`;
+  };
+  draw();
+  ov.querySelectorAll<HTMLButtonElement>('.tgl').forEach((b) => {
     b.onclick = () => {
-      layout = b.dataset.l as Layout;
-      for (const p of pairs) p.layout = layout;
-      showPairs();
+      const t = b.dataset.t;
+      if (t === 'blur') blurOn = !blurOn;
+      if (t === 'labels') settings.labels = !settings.labels;
+      if (t === 'black') settings.blackBg = !settings.blackBg;
+      saveSettings(settings);
+      draw();
     };
   });
-  $<HTMLInputElement>('#blur').onchange = (e) => {
-    blurOn = (e.target as HTMLInputElement).checked;
-    drawList();
-  };
-  $<HTMLInputElement>('#color').onchange = (e) => {
-    settings.colorMatch = Number((e.target as HTMLInputElement).value);
+  const color = $<HTMLInputElement>('#color', ov);
+  color.oninput = () => ($('#vColor', ov).textContent = `${Math.round(Number(color.value) * 100)}%`);
+  color.onchange = () => {
+    settings.colorMatch = Number(color.value);
     saveSettings(settings);
-    $('#vColor').textContent = `${Math.round(settings.colorMatch * 100)}%`;
-    drawList();
+    draw();
   };
-  $<HTMLInputElement>('#black').onchange = (e) => {
-    settings.blackBg = (e.target as HTMLInputElement).checked;
-    saveSettings(settings);
-    drawList();
+  const close = () => {
+    ov.remove();
+    showPairs();
   };
-  $<HTMLInputElement>('#labels').onchange = (e) => {
-    settings.labels = (e.target as HTMLInputElement).checked;
-    saveSettings(settings);
-    drawList();
+  $('#close', ov).onclick = close;
+  ov.onclick = (e) => e.target === ov && close();
+  $('#save', ov).onclick = () => {
+    close();
+    exportPairs(false);
   };
-  $('#export').onclick = () => exportPairs(false);
-  $('#exportSingles').onclick = () => exportPairs(true);
-  $('#toPrompt').onclick = showPrompt;
+  $('#singles', ov).onclick = () => {
+    close();
+    exportPairs(true);
+  };
 }
 
 function diffNote(p: PairState) {
@@ -559,6 +665,7 @@ function chooseShot(p: PairState, which: 'before' | 'after', redraw: () => void)
 // ---------- 画面3: 位置・ぼかしの調整（src/editor.ts） ----------
 function showEditor(index: number) {
   screen = 'edit';
+  setScreenClass('edit');
   const p = pairs[index];
   openEditor(app, {
     pair: p,
@@ -659,26 +766,33 @@ function toFile(c: HTMLCanvasElement, name: string): Promise<File> {
 function showPrompt() {
   const from = screen;
   screen = 'prompt';
+  setScreenClass('prompt');
+  const chip = (on: boolean, attr: string, label: string) => `<button class="chip ${on ? 'on' : ''}" ${attr}>${label}</button>`;
   app.replaceChildren(
-    h(`<div class="bar"><div class="side"><button class="link" id="back">‹ 戻る</button></div>
-      <div class="title">依頼文を作る</div><div class="side r"></div></div>`),
-    h(`<div class="list">
-      <div class="row col"><div>術式 <span class="note">フォルダ名の術式部分をそのまま貼れます（例: 鼻フル(肋)_貴族猫_KN(内外)）</span></div>
-        <input id="procedures" value="${esc(prompt.procedures)}" placeholder="鼻フル(肋)_貴族猫"></div>
-      <div class="row">経過<select id="pg">${PROGRESS_OPTIONS.map(
-        (o) => `<option value="${o.value}" ${o.value === progress ? 'selected' : ''}>${o.label}</option>`,
-      ).join('')}</select></div>
-      <div class="row">性別<div class="seg" id="sex"><button class="${prompt.sex === '女性' ? 'on' : ''}">女性</button><button class="${prompt.sex === '男性' ? 'on' : ''}">男性</button></div></div>
-      <div class="row">モニター<div class="seg" id="scope"><button class="${prompt.scope === '部分モニター' ? 'on' : ''}">部分</button><button class="${prompt.scope === '全顔モニター' ? 'on' : ''}">全顔</button></div></div>
-      <div class="row">他院修正<label class="switch"><input type="checkbox" id="rev" ${prompt.revision ? 'checked' : ''}><span></span></label></div>
-      <div class="row col"><div>悩み</div><textarea id="concern" rows="2" placeholder="鼻先が丸い、中顔面が平坦">${esc(prompt.concern)}</textarea></div>
-      <div class="row col"><div>一言コメント</div><textarea id="comment" rows="3" placeholder="こだわり・施術のポイント">${esc(prompt.comment)}</textarea></div>
-      <div class="row">英訳を付ける<label class="switch"><input type="checkbox" id="en" ${prompt.english ? 'checked' : ''}><span></span></label></div>
-    </div>`),
-    h(`<p class="note">患者様の氏名・IDは入れないでください。</p>`),
-    h(`<pre class="promptbox" id="out"></pre>`),
-    h(`<button class="btn" id="copy">コピーする</button>`),
-    h(`<a class="btn ghost" href="https://chatgpt.com/" target="_blank" rel="noopener">ChatGPTを開く</a>`),
+    h(topBar(backBtn('戻る'), '依頼文')),
+    h(prog(3)),
+    h(`<section class="card form">
+      <label class="fld"><span>術式</span>
+        <input id="procedures" value="${esc(prompt.procedures)}" placeholder="鼻フル(肋)_貴族猫" autocomplete="off">
+        <small class="note">フォルダ名の術式部分をそのまま貼れます</small></label>
+      <div class="fld"><span>経過</span><div class="chips wrap" id="pg">${PROGRESS_OPTIONS.map((o) =>
+        chip(o.value === progress, `data-v="${o.value}"`, o.label),
+      ).join('')}</div></div>
+      <div class="fld"><span>性別・範囲</span><div class="chips wrap">
+        <span class="chips" id="sex">${chip(prompt.sex === '女性', '', '女性')}${chip(prompt.sex === '男性', '', '男性')}</span>
+        <span class="chips" id="scope">${chip(prompt.scope === '部分モニター', '', '部分')}${chip(prompt.scope === '全顔モニター', '', '全顔')}</span>
+      </div></div>
+      <div class="fld"><span>そのほか</span><div class="chips wrap">
+        <button class="chip tgl" id="rev" aria-pressed="${prompt.revision}">他院修正</button>
+        <button class="chip tgl" id="en" aria-pressed="${prompt.english}">英訳を付ける</button></div></div>
+      <label class="fld"><span>悩み</span><textarea id="concern" rows="2" placeholder="鼻先が丸い、中顔面が平坦">${esc(prompt.concern)}</textarea></label>
+      <label class="fld"><span>ひとこと</span><textarea id="comment" rows="3" placeholder="こだわり・施術のポイント">${esc(prompt.comment)}</textarea></label>
+    </section>`),
+    h(`<p class="note">${icon('lock', 14)}患者様の氏名・IDは入れないでください。</p>`),
+    h(`<pre class="promptbox" id="out" aria-label="依頼文のプレビュー"></pre>`),
+    h(`<div class="foot row2">
+      <button class="btn" id="copy">${icon('copy', 18)}<span>コピーする</span></button>
+      <a class="btn ghost" href="https://chatgpt.com/" target="_blank" rel="noopener">ChatGPT ${icon('ext', 16)}</a></div>`),
   );
   const out = $('#out');
   const update = () => (out.textContent = buildPrompt(prompt));
@@ -692,36 +806,42 @@ function showPrompt() {
   bindText('procedures', 'procedures');
   bindText('concern', 'concern');
   bindText('comment', 'comment');
-  $<HTMLSelectElement>('#pg').onchange = (e) => {
-    progress = (e.target as HTMLSelectElement).value as Progress;
-    prompt.progress = progressText(progress);
-    update();
-  };
-  const seg = (id: string, set: (t: string) => void) =>
+  const group = (id: string, set: (b: HTMLButtonElement) => void) =>
     $(`#${id}`)
-      .querySelectorAll('button')
+      .querySelectorAll<HTMLButtonElement>('.chip')
       .forEach((b) => {
         b.onclick = () => {
-          $(`#${id}`).querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
-          set(b.textContent!);
+          $(`#${id}`).querySelectorAll('.chip').forEach((x) => x.classList.toggle('on', x === b));
+          set(b);
           update();
         };
       });
-  seg('sex', (t) => (prompt.sex = t as PromptInput['sex']));
-  seg('scope', (t) => (prompt.scope = t === '全顔' ? '全顔モニター' : '部分モニター'));
-  $<HTMLInputElement>('#rev').onchange = (e) => {
-    prompt.revision = (e.target as HTMLInputElement).checked;
-    update();
+  group('pg', (b) => {
+    progress = b.dataset.v as Progress;
+    prompt.progress = progressText(progress);
+  });
+  group('sex', (b) => (prompt.sex = b.textContent as PromptInput['sex']));
+  group('scope', (b) => (prompt.scope = b.textContent === '全顔' ? '全顔モニター' : '部分モニター'));
+  const toggle = (id: string, key: 'revision' | 'english') => {
+    const b = $(`#${id}`);
+    b.onclick = () => {
+      prompt[key] = !prompt[key];
+      b.setAttribute('aria-pressed', String(prompt[key]));
+      update();
+    };
   };
-  $<HTMLInputElement>('#en').onchange = (e) => {
-    prompt.english = (e.target as HTMLInputElement).checked;
-    update();
-  };
+  toggle('rev', 'revision');
+  toggle('en', 'english');
   $('#copy').onclick = async () => {
+    const b = $('#copy');
     try {
       await navigator.clipboard.writeText(buildPrompt(prompt));
-      $('#copy').textContent = 'コピーしました';
-      setTimeout(() => ($('#copy').textContent = 'コピーする'), 1500);
+      b.classList.add('done');
+      $('span', b).textContent = 'コピーしました';
+      setTimeout(() => {
+        b.classList.remove('done');
+        $('span', b).textContent = 'コピーする';
+      }, 1600);
     } catch {
       alert('コピーできませんでした。上の文章を長押ししてコピーしてください。');
     }
