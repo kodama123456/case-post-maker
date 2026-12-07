@@ -253,12 +253,14 @@ function showDropbox(error = '') {
     showDropbox();
   };
   if (!dbx.isLoggedIn()) {
-    app.append(h(`<p class="note">症例写真フォルダ（/症例写真/守屋・/症例写真/鉄）から、術前・術後の写真をまとめて読み込みます。最初に一度だけ Dropbox へのログインが必要です。</p>`));
+    app.append(h(`<p class="note">Dropbox の症例写真フォルダから、術前・術後の写真をまとめて読み込みます。最初に一度だけ Dropbox へのログインが必要です。</p>`));
     app.append(h(`<button class="btn" id="login">Dropbox にログイン</button>`));
     $('#login').onclick = () => dbx.login().catch((e) => showDropbox(String(e.message ?? e)));
     return;
   }
-  app.append(h(`<div class="list"><div class="row col"><div>カルテ番号 または 名前（カナ）</div>
+  app.append(h(`<div class="list"><div class="row">医師<div class="seg" id="doctor">${dbx.DOCTORS.map(
+    (d) => `<button data-d="${d.name}" class="${settings.doctor === d.name ? 'on' : ''}">${d.name}</button>`,
+  ).join('')}</div></div><div class="row col"><div>カルテ番号 または 名前（カナ）</div>
     <input id="q" inputmode="search" enterkeyhint="search" autocomplete="off" value="${esc(dbxQuery)}" placeholder="23047 / イガラシ"></div></div>`));
   const results = h(`<div></div>`);
   app.append(results);
@@ -268,7 +270,7 @@ function showDropbox(error = '') {
     if (!patients) return;
     const hits = dbx.searchPatients(patients, dbxQuery);
     results.replaceChildren();
-    if (!dbxQuery.trim()) return results.append(h(`<p class="note">${patients.length} 人の症例フォルダがあります。</p>`));
+    if (!dbxQuery.trim()) return results.append(h(`<p class="note">${esc(settings.doctor)}先生のフォルダに ${patients.length} 人の症例があります。</p>`));
     if (!hits.length) return results.append(h(`<p class="note">見つかりません。</p>`));
     const list = h(`<div class="list"></div>`);
     for (const p of hits.slice(0, 30)) {
@@ -284,8 +286,17 @@ function showDropbox(error = '') {
     render();
   };
   results.append(h(`<p class="note">症例フォルダを読み込み中…</p>`));
+  $('#doctor')
+    .querySelectorAll<HTMLButtonElement>('button')
+    .forEach((b) => {
+      b.onclick = () => {
+        settings.doctor = b.dataset.d!;
+        saveSettings(settings);
+        showDropbox();
+      };
+    });
   dbx
-    .allPatients()
+    .allPatients(settings.doctor)
     .then((list) => {
       patients = list;
       if (screen === 'dropbox') render();
@@ -410,7 +421,10 @@ function showPairs() {
     if (!pairs.length) listEl.append(h(`<p class="note">同じ角度の術前・術後がそろった写真がありません。下の「分類を直す」で角度を変えてください。</p>`));
     pairs.forEach((p, i) => {
       const card = h(`<div class="card">
-        <div class="row"><label class="check"><input type="checkbox" ${p.use ? 'checked' : ''}> <b>${ANGLE_LABEL[p.angle]}</b></label>
+        <div class="row"><label class="check"><input type="checkbox" ${p.use ? 'checked' : ''}>
+          <select class="anglesel" aria-label="方向">${ANGLES.map(
+            (g) => `<option value="${g}" ${g === p.angle ? 'selected' : ''}>${ANGLE_LABEL[g]}</option>`,
+          ).join('')}</select></label>
           <span class="note">${diffNote(p)}</span></div>
         <div class="preview"></div>
         <button class="cmp" data-act="c">押している間、色補正なしで表示</button>
@@ -433,6 +447,11 @@ function showPairs() {
       };
       cmp.onpointerup = cmp.onpointerleave = cmp.onpointercancel = () => cmp.classList.contains('on') && showRaw(false);
       $<HTMLInputElement>('input', card).onchange = (e) => (p.use = (e.target as HTMLInputElement).checked);
+      // 方向の付け替え（配置のルール・書き出しのファイル名も変わる）
+      $<HTMLSelectElement>('.anglesel', card).onchange = (e) => {
+        p.angle = (e.target as HTMLSelectElement).value as Angle;
+        drawList();
+      };
       card.querySelectorAll<HTMLButtonElement>('button[data-act]').forEach((b) => {
         b.onclick = () => {
           const act = b.dataset.act;
@@ -560,16 +579,25 @@ function showEditor(index: number) {
       <div class="side r"><button class="link" id="done"><b>完了</b></button></div></div>`),
     h(`<div class="seg wide" id="which"><button data-w="before" class="on">術前</button><button data-w="after">術後</button></div>`),
   );
-  const stage = h(`<div class="stage"></div>`);
+  // 写真が画面を占領しないよう、高さは画面の 48% までに収める（操作ボタンが常に見える）
+  const outer = h(`<div class="stage-wrap"></div>`);
+  const stage = h(`<div class="stage" style="width:min(100%, calc(48vh * ${(CW / CH).toFixed(4)}))"></div>`);
   const cv = document.createElement('canvas');
   cv.width = CW;
   cv.height = CH;
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', `0 0 ${CW} ${CH}`);
   stage.append(cv, svg);
-  app.append(stage);
+  outer.append(stage);
+  app.append(outer);
+  app.append(
+    h(`<div class="list"><div class="row col"><div>傾き <span class="note" id="vRot"></span></div>
+      <div class="rotrow"><button class="btn ghost small" id="rotL">↺</button>
+      <input type="range" id="rot" min="-20" max="20" step="0.5">
+      <button class="btn ghost small" id="rotR">↻</button></div></div></div>`),
+  );
   app.append(h(`<p class="note">術後は顔の特徴点で術前に自動で重ねています。術前を動かすと術後も一緒に動きます。<br>
-    1本指でドラッグ → 移動、2本指でピンチ → 拡大・縮小。ぼかし（点線）はタップで選んでから動かせます。</p>`));
+    1本指でドラッグ → 移動、2本指でピンチ → 拡大・縮小、2本指でひねる → 傾き。ぼかし（点線）はタップで選んでから動かせます。</p>`));
   app.append(
     h(`<div class="btns">
       <button class="btn ghost" id="add">＋ ぼかしを追加</button>
@@ -637,7 +665,17 @@ function showEditor(index: number) {
     return -1;
   };
   const pts = new Map<number, { x: number; y: number }>();
-  let pinch: { d: number; zoom: number; rx: number; ry: number } | null = null;
+  let pinch: { d: number; ang: number; rot: number; zoom: number; rx: number; ry: number } | null = null;
+  const angle = () => {
+    const [a, b] = [...pts.values()];
+    return (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
+  };
+  const rotEl = () => $<HTMLInputElement>('#rot');
+  const syncRot = () => {
+    const v = side().adj[layout].rot ?? 0;
+    rotEl().value = String(v);
+    $('#vRot').textContent = `${v > 0 ? '+' : ''}${v.toFixed(1)}°`;
+  };
   let moved = false;
   let downHit = -1;
   const dist = () => {
@@ -654,7 +692,7 @@ function showEditor(index: number) {
       redraw();
     } else if (pts.size === 2) {
       const e = selected >= 0 ? side().blurs[selected] : null;
-      pinch = { d: dist(), zoom: side().adj[layout].zoom, rx: e?.rx ?? 0, ry: e?.ry ?? 0 };
+      pinch = { d: dist(), ang: angle(), rot: side().adj[layout].rot ?? 0, zoom: side().adj[layout].zoom, rx: e?.rx ?? 0, ry: e?.ry ?? 0 };
     }
   };
   stage.onpointermove = (ev) => {
@@ -668,7 +706,15 @@ function showEditor(index: number) {
       if (selected >= 0) {
         side().blurs[selected].rx = pinch.rx * r;
         side().blurs[selected].ry = pinch.ry * r;
-      } else adj.zoom = Math.min(6, Math.max(0.3, pinch.zoom * r));
+      } else {
+        adj.zoom = Math.min(6, Math.max(0.3, pinch.zoom * r));
+        // 2本指をひねると傾きが変わる
+        let da = angle() - pinch.ang;
+        if (da > 180) da -= 360;
+        if (da < -180) da += 360;
+        adj.rot = Math.max(-20, Math.min(20, Math.round((pinch.rot + da) * 2) / 2));
+        syncRot();
+      }
       moved = true;
       redraw();
       return;
@@ -699,9 +745,24 @@ function showEditor(index: number) {
   stage.onpointerup = up;
   stage.onpointercancel = up;
 
+  syncRot();
+  rotEl().oninput = () => {
+    side().adj[layout].rot = Number(rotEl().value);
+    syncRot();
+    redraw();
+  };
+  const nudge = (d: number) => {
+    const a = side().adj[layout];
+    a.rot = Math.max(-20, Math.min(20, (a.rot ?? 0) + d));
+    syncRot();
+    redraw();
+  };
+  $('#rotL').onclick = () => nudge(-0.5);
+  $('#rotR').onclick = () => nudge(0.5);
   $('#which').querySelectorAll('button').forEach((b) => {
     b.onclick = () => {
       which = b.dataset.w as 'before' | 'after';
+      syncRot();
       selected = -1;
       $('#which').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
       redraw();
@@ -730,6 +791,7 @@ function showEditor(index: number) {
   };
   $('#auto').onclick = () => {
     side().adj[layout] = { ...NO_ADJUST };
+    syncRot();
     side().blurs = side().shot.a.eyes.map((e) => ({ ...e }));
     selected = -1;
     redraw();

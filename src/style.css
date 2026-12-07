@@ -108,3 +108,10 @@ a.btn { text-align: center; text-decoration: none; }
 .dbxrow { width: 100%; background: none; border: 0; color: inherit; text-align: left; font: inherit; gap: 8px; }
 .dbxrow .sub { color: var(--sub); font-size: 13px; }
 .row select { max-width: 60%; }
+/* 調整画面: 写真は画面の半分ほどに収め、操作を常に見えるように */
+.stage-wrap { display: flex; justify-content: center; background: #000; border-radius: 8px; margin: 8px 0; }
+.stage-wrap .stage { margin: 0; flex: none; }
+.rotrow { display: flex; align-items: center; gap: 8px; }
+.rotrow input { flex: 1; }
+.rotrow .btn.small { padding: 6px 12px; font-size: 18px; margin: 0; }
+.anglesel { font-weight: 600; padding: 4px 8px; }

@@ -7,7 +7,11 @@ const KEY = 'case-post-maker-dropbox-v2';
 /** このアプリが求める権限（読み取りのみ。Dropbox 上の写真を変更・削除できない） */
 const SCOPES = 'account_info.read files.metadata.read files.content.read';
 const VERIFIER = 'case-post-maker-dropbox-verifier';
-export const DOCTOR_DIRS = ['/症例写真/守屋', '/症例写真/鉄'];
+/** 医師ごとの症例写真フォルダ（先頭が初期値）。将来ほかの医師が使うときはここに追加する */
+export const DOCTORS = [
+  { name: '守屋', dir: '/症例写真/守屋' },
+  { name: '鉄', dir: '/症例写真/鉄' },
+];
 const IMG = /\.(jpe?g|heic|png)$/i;
 
 export interface Entry {
@@ -206,15 +210,16 @@ export function parsePatient(e: Entry, doctor: string): Patient | null {
   };
 }
 
-let patientCache: Patient[] | null = null;
-export async function allPatients(): Promise<Patient[]> {
-  if (!patientCache) {
-    const lists = await Promise.all(
-      DOCTOR_DIRS.map(async (d) => (await listFolder(d)).map((e) => parsePatient(e, d.split('/').pop()!))),
-    );
-    patientCache = lists.flat().filter((p): p is Patient => !!p);
+const patientCache = new Map<string, Patient[]>();
+/** 選んだ医師のフォルダにある患者の一覧 */
+export async function allPatients(doctor: string): Promise<Patient[]> {
+  let list = patientCache.get(doctor);
+  if (!list) {
+    const d = DOCTORS.find((x) => x.name === doctor) ?? DOCTORS[0];
+    list = (await listFolder(d.dir)).map((e) => parsePatient(e, d.name)).filter((p): p is Patient => !!p);
+    patientCache.set(doctor, list);
   }
-  return patientCache;
+  return list;
 }
 
 const toKata = (s: string) => s.replace(/[ぁ-ゖ]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0x60));
