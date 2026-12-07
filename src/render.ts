@@ -10,20 +10,52 @@ import { kindOf, type Angle, type Shot } from './classify';
 
 export type Layout = 'lr' | 'tb';
 
-/** 書き出しサイズ。lr = 表紙（左右並び）、tb = 解説・価格ページ（上下並び） */
 /**
- * face = 「目の中心〜顎先」の長さが枠の高さに占める割合、eye = 目の中心の高さ（枠の上からの比）。
- * あおりは目と顎の間が長く写るので別の値。
+ * 書き出しの既定サイズ。lr = 表紙（左右並び）、tb = 解説・価格ページ（上下並び）。
+ * head = 「頭頂部〜顎先」が枠の高さに占める割合、top = 頭頂部の位置（枠の上からの比）。
+ *   頭全体の高さは顔の向きでほとんど変わらないので、正面・斜め・横で顔の大きさがそろう。
+ * face / eye = 「目の中心〜顎先」の割合と目の高さ。頭頂部が写らないあおりと、頭頂部が取れない写真に使う。
  */
 export const LAYOUT: Record<
   Layout,
-  { label: string; w: number; h: number; cols: number; face: number; eye: number; faceAori: number; eyeAori: number }
+  {
+    label: string; w: number; h: number; cols: number;
+    head: number; top: number; face: number; eye: number; faceAori: number; eyeAori: number;
+  }
 > = {
   // Canva テンプレート 1枚目の写真欄（1080×1350 のうち、上の帯を除いた部分）に合わせた大きさ
-  lr: { label: '左右（表紙用）', w: 1080, h: 1012, cols: 2, face: 0.3, eye: 0.36, faceAori: 0.26, eyeAori: 0.26 },
+  lr: { label: '左右（表紙用）', w: 1080, h: 1012, cols: 2, head: 0.6, top: 0.08, face: 0.3, eye: 0.36, faceAori: 0.26, eyeAori: 0.26 },
   // 2・3枚目の写真欄（上下に2段）
-  tb: { label: '上下（解説・価格ページ用）', w: 1080, h: 1080, cols: 1, face: 0.4, eye: 0.4, faceAori: 0.34, eyeAori: 0.26 },
+  tb: { label: '上下（解説・価格ページ用）', w: 1080, h: 1080, cols: 1, head: 0.8, top: 0.06, face: 0.4, eye: 0.4, faceAori: 0.34, eyeAori: 0.26 },
 };
+
+/** 向きごとの顔の大きさの補正（1 = そのまま）。あとで設定画面から変えられるようにする */
+export type Kind = 'front' | 'oblique' | 'profile' | 'aori';
+export const ANGLE_SCALE: Record<Kind, number> = { front: 1, oblique: 1, profile: 1, aori: 1 };
+
+/** BEFORE / AFTER の表記の見た目 */
+export interface LabelStyle {
+  /** 大きさ（1 = 標準） */
+  scale: number;
+  color: string;
+  /** auto = 左右並びは左下、上下並びは左上 */
+  position: 'auto' | 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+  font: string;
+  shadow: boolean;
+}
+export const DEFAULT_LABEL: LabelStyle = {
+  scale: 1,
+  color: '#ffffff',
+  position: 'auto',
+  font: '"Times New Roman", "Hiragino Mincho ProN", serif',
+  shadow: true,
+};
+
+/** 画像のまわりの枠線（太さは書き出し画像の px） */
+export interface Border {
+  width: number;
+  color: string;
+}
 
 export interface Adjust {
   zoom: number;
@@ -48,15 +80,36 @@ export interface Options {
   colorMatch: number; // 0〜1
   labels: boolean;
   afterLabel: string; // 例: 'AFTER 6M'
+  // ---- 以下は今後の機能用（省略時は今までと同じ見た目） ----
+  /** 背景を透過する（人物の輪郭で切り抜く。PNG で書き出す） */
+  transparent?: boolean;
+  /** 書き出しサイズ（ペア全体の幅・高さ）。省略時は LAYOUT の既定 */
+  size?: { w: number; h: number };
+  /** 向きごとの顔の大きさの補正。省略時は ANGLE_SCALE */
+  angleScale?: Partial<Record<Kind, number>>;
+  /** BEFORE / AFTER の表記の見た目（一部だけ指定可） */
+  labelStyle?: Partial<LabelStyle>;
+  /** 1枚ごとのまわりの枠線 */
+  border?: Border | null;
 }
+
+/** 透過のときは PNG、それ以外は JPEG */
+export const fileTypeOf = (opt: Options) => (opt.transparent ? 'image/png' : 'image/jpeg');
 
 export function newSide(shot: Shot): Side {
   return { shot, adj: { lr: { ...NO_ADJUST }, tb: { ...NO_ADJUST } }, blurs: shot.a.eyes.map((e) => ({ ...e })) };
 }
 
-function cellSize(layout: Layout) {
+/** ペア全体のサイズ（指定があればそれ） */
+export function pairSize(layout: Layout, size?: { w: number; h: number }) {
   const L = LAYOUT[layout];
-  return L.cols === 2 ? { CW: L.w / 2, CH: L.h } : { CW: L.w, CH: L.h / 2 };
+  return { w: Math.round(size?.w ?? L.w), h: Math.round(size?.h ?? L.h) };
+}
+/** 1枚分の枠のサイズ */
+function cellSize(layout: Layout, size?: { w: number; h: number }) {
+  const L = LAYOUT[layout];
+  const { w, h } = pairSize(layout, size);
+  return L.cols === 2 ? { CW: Math.round(w / 2), CH: h } : { CW: w, CH: Math.round(h / 2) };
 }
 
 // ---------- 座標変換（アフィン行列） ----------
@@ -142,26 +195,40 @@ function faceFrame(a: Analysis) {
 }
 
 /**
- * 1枚目（術前）の基本の配置。目の高さと「目〜顎先」の長さで大きさを決める（髪型・ヘアバンドの影響を受けない）。
- * 正面・あおりは目の傾きを水平に直す。
+ * 1枚目（術前）の基本の配置。
+ *  正面・斜め・横: 頭全体（頭頂部〜顎先）の高さで大きさを決め、頭頂部の位置をそろえる（向きで大きさが変わりにくい）。
+ *  あおり・頭頂部が取れない写真: 目の高さと「目〜顎先」の長さで決める。
+ * 正面・あおりは目の傾きを水平に直す。angleScale で向きごとの大きさを補正できる。
  */
-function baseMatrix(a: Analysis, angle: Angle, layout: Layout, CW: number, CH: number): Mat {
+function baseMatrix(
+  a: Analysis,
+  angle: Angle,
+  layout: Layout,
+  CW: number,
+  CH: number,
+  angleScale?: Partial<Record<Kind, number>>,
+): Mat {
   const L = LAYOUT[layout];
-  const kind = kindOf(angle);
+  const kind = kindOf(angle) as Kind;
   const f = faceFrame(a);
   if (!f) {
     const k = Math.max(CW / a.w, CH / a.h);
     return [k, 0, 0, k, (CW - a.w * k) / 2, (CH - a.h * k) / 2];
   }
-  const faceH = Math.hypot(f.chin.x - f.eye.x, f.chin.y - f.eye.y);
-  let k = ((kind === 'aori' ? L.faceAori : L.face) * CH) / Math.max(1, faceH);
-  // 顔の横幅が枠の 90% を超えないように
-  k = Math.min(k, (0.9 * CW) / Math.max(1, f.x1 - f.x0));
+  const adjK = angleScale?.[kind] ?? ANGLE_SCALE[kind];
   const level = kind === 'front' || kind === 'aori' ? -Math.max(-0.17, Math.min(0.17, f.roll)) : 0;
-  // 横方向は顔の範囲の中央、縦方向は目の高さを基準に置く
   const cx = (f.x0 + f.x1) / 2;
+  const fitW = (k: number) => Math.min(k, (0.9 * CW) / Math.max(1, f.x1 - f.x0));
+  const headH = a.chin - a.top;
+  if (kind !== 'aori' && a.faceFound && headH > 10) {
+    // 頭頂部（の真上の顔の中心）を軸に回転 → 拡大 → 頭頂部を所定の位置へ
+    const k = fitW(((L.head * CH) / headH) * adjK);
+    const toTop = mul(Rot(level), T(-cx, -a.top));
+    return mul(T(CW / 2, L.top * CH), mul(S(k), toTop));
+  }
+  const faceH = Math.hypot(f.chin.x - f.eye.x, f.chin.y - f.eye.y);
+  const k = fitW((((kind === 'aori' ? L.faceAori : L.face) * CH) / Math.max(1, faceH)) * adjK);
   const eyeY = kind === 'aori' ? L.eyeAori : L.eye;
-  // 目の中心まわりに回転 → 拡大 → 所定の位置へ
   const toEye = mul(Rot(level), T(-f.eye.x, -f.eye.y));
   const c = apply(toEye, cx, f.eye.y);
   return mul(T(CW / 2, eyeY * CH), mul(S(k), mul(T(-c.x, 0), toEye)));
@@ -179,12 +246,21 @@ function adjMatrix(adj: Adjust, CW: number, CH: number): Mat {
  *  術後: 術後の手動調整 ∘ 術前の手動調整 ∘ 術前の基本の配置 ∘ 術後→術前の重ね合わせ
  *  （術前を動かすと術後も一緒に動き、重ね合わせが崩れない）
  */
-export function sideMatrix(p: PairState, which: 'before' | 'after', layout: Layout, CW: number, CH: number): Mat {
+export function sideMatrix(
+  p: PairState,
+  which: 'before' | 'after',
+  layout: Layout,
+  CW: number,
+  CH: number,
+  angleScale?: Partial<Record<Kind, number>>,
+): Mat {
   const b = p.before, a = p.after;
-  const base = mul(adjMatrix(b.adj[layout], CW, CH), baseMatrix(b.shot.a, p.angle, layout, CW, CH));
+  const base = mul(adjMatrix(b.adj[layout], CW, CH), baseMatrix(b.shot.a, p.angle, layout, CW, CH, angleScale));
   if (which === 'before') return base;
   const al = alignMatrix(a.shot.a, b.shot.a);
-  const own = al ? mul(base, al) : mul(adjMatrix(b.adj[layout], CW, CH), baseMatrix(a.shot.a, p.angle, layout, CW, CH));
+  const own = al
+    ? mul(base, al)
+    : mul(adjMatrix(b.adj[layout], CW, CH), baseMatrix(a.shot.a, p.angle, layout, CW, CH, angleScale));
   return mul(adjMatrix(a.adj[layout], CW, CH), own);
 }
 
@@ -305,8 +381,10 @@ export function renderSide(
   const s = scaleOf(M);
   const cell = canvas(CW, CH);
   const c = cell.getContext('2d', { willReadFrequently: true })!;
-  c.fillStyle = '#000';
-  c.fillRect(0, 0, CW, CH);
+  if (!opt.transparent) {
+    c.fillStyle = '#000';
+    c.fillRect(0, 0, CW, CH);
+  }
   c.imageSmoothingEnabled = true;
   c.imageSmoothingQuality = 'high';
   // 高解像度画像があればそれを使う（解析座標は縮小画像基準なので倍率を補正）
@@ -316,14 +394,15 @@ export function renderSide(
   c.drawImage(src, 0, 0);
   c.setTransform(1, 0, 0, 1, 0, 0);
 
-  const needPixels = opt.blackBg || !!xfer;
+  const cut = opt.blackBg || !!opt.transparent;
+  const needPixels = cut || !!xfer;
   if (needPixels) {
     const img = c.getImageData(0, 0, CW, CH);
     const d = img.data;
     const fx = xfer ? makeXfer(xfer) : null;
     const tmp = [0, 0, 0];
     let md: Uint8ClampedArray | null = null;
-    if (opt.blackBg) {
+    if (cut) {
       const mk = canvas(CW, CH);
       const m = mk.getContext('2d', { willReadFrequently: true })!;
       const ms = a.w / a.maskW;
@@ -339,7 +418,10 @@ export function renderSide(
         fx(r, g, b, tmp);
         [r, g, b] = tmp;
       }
-      if (md) {
+      if (md && opt.transparent) {
+        // 背景透過: 人物の輪郭の外を透明に（色はそのまま）
+        d[i + 3] = Math.min(d[i + 3], md[i + 3]);
+      } else if (md) {
         const l = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2] + 0.5) | 0;
         const k = lut[l] * (md[i + 3] / 255);
         if (k !== 1) {
@@ -367,16 +449,28 @@ export function renderSide(
   }
 
   if (opt.labels && label) {
-    const fs = Math.round(Math.min(CW, CH) * (layout === 'lr' ? 0.07 : 0.075));
-    c.font = `${fs}px "Times New Roman", "Hiragino Mincho ProN", serif`;
-    c.fillStyle = '#fff';
+    const st = { ...DEFAULT_LABEL, ...opt.labelStyle };
+    const fs = Math.max(8, Math.round(Math.min(CW, CH) * (layout === 'lr' ? 0.07 : 0.075) * st.scale));
+    c.font = `${fs}px ${st.font}`;
+    c.fillStyle = st.color;
     c.shadowColor = 'rgba(0,0,0,.6)';
-    c.shadowBlur = fs * 0.3;
+    c.shadowBlur = st.shadow ? fs * 0.3 : 0;
     c.textBaseline = 'alphabetic';
     const pad = Math.round(fs * 0.6);
-    if (layout === 'lr') c.fillText(label, pad, CH - pad);
-    else c.fillText(label, pad, pad + fs);
+    const pos = st.position === 'auto' ? (layout === 'lr' ? 'bottom-left' : 'top-left') : st.position;
+    const right = pos.endsWith('right');
+    c.textAlign = right ? 'right' : 'left';
+    const x = right ? CW - pad : pad;
+    const y = pos.startsWith('top') ? pad + fs : CH - pad;
+    c.fillText(label, x, y);
     c.shadowBlur = 0;
+    c.textAlign = 'left';
+  }
+  if (opt.border && opt.border.width > 0) {
+    const w = opt.border.width;
+    c.strokeStyle = opt.border.color;
+    c.lineWidth = w;
+    c.strokeRect(w / 2, w / 2, CW - w, CH - w);
   }
   return cell;
 }
@@ -429,14 +523,16 @@ export interface PairState {
 /** ペアを1枚に（scale でプレビュー用に縮小） */
 export function renderPair(p: PairState, layout: Layout, opt: Options, scale = 1): HTMLCanvasElement {
   const L = LAYOUT[layout];
-  const { CW: cw, CH: ch } = cellSize(layout);
+  const P = pairSize(layout, opt.size);
+  const { CW: cw, CH: ch } = cellSize(layout, opt.size);
   const CW = Math.round(cw * scale);
   const CH = Math.round(ch * scale);
   const g = colorPlan(p.before.shot.a, p.after.shot.a, opt.colorMatch);
   const sc = (m: Mat): Mat => mul(S(scale), m);
-  const before = renderSide(p.before, sc(sideMatrix(p, 'before', layout, cw, ch)), CW, CH, g.before, opt, 'BEFORE', layout);
-  const after = renderSide(p.after, sc(sideMatrix(p, 'after', layout, cw, ch)), CW, CH, g.after, opt, opt.afterLabel, layout);
-  const out = canvas(Math.round(L.w * scale), Math.round(L.h * scale));
+  const o = scale === 1 || !opt.border ? opt : { ...opt, border: { ...opt.border, width: opt.border.width * scale } };
+  const before = renderSide(p.before, sc(sideMatrix(p, 'before', layout, cw, ch, opt.angleScale)), CW, CH, g.before, o, 'BEFORE', layout);
+  const after = renderSide(p.after, sc(sideMatrix(p, 'after', layout, cw, ch, opt.angleScale)), CW, CH, g.after, o, opt.afterLabel, layout);
+  const out = canvas(Math.round(P.w * scale), Math.round(P.h * scale));
   const ctx = out.getContext('2d')!;
   ctx.drawImage(before, 0, 0);
   if (L.cols === 2) ctx.drawImage(after, CW, 0);
@@ -446,12 +542,22 @@ export function renderPair(p: PairState, layout: Layout, opt: Options, scale = 1
 
 /** 1枚ずつ（Canva で個別に差し込む用） */
 export function renderSingles(p: PairState, layout: Layout, opt: Options) {
-  const { CW, CH } = cellSize(layout);
+  const { CW, CH } = cellSize(layout, opt.size);
   const g = colorPlan(p.before.shot.a, p.after.shot.a, opt.colorMatch);
   return {
-    before: renderSide(p.before, sideMatrix(p, 'before', layout, CW, CH), CW, CH, g.before, opt, 'BEFORE', layout),
-    after: renderSide(p.after, sideMatrix(p, 'after', layout, CW, CH), CW, CH, g.after, opt, opt.afterLabel, layout),
+    before: renderSide(p.before, sideMatrix(p, 'before', layout, CW, CH, opt.angleScale), CW, CH, g.before, opt, 'BEFORE', layout),
+    after: renderSide(p.after, sideMatrix(p, 'after', layout, CW, CH, opt.angleScale), CW, CH, g.after, opt, opt.afterLabel, layout),
   };
+}
+
+/**
+ * 写真1枚だけを、好きなサイズで書き出す（術前だけ、術後だけ、ペアにしない写真など）。
+ * 縦長の枠は表紙（lr）、横長・正方形の枠は上下並び（tb）の配置ルールを使う。label が空なら表記なし。
+ */
+export function renderShot(side: Side, angle: Angle, w: number, h: number, opt: Options, label = ''): HTMLCanvasElement {
+  const layout: Layout = w / h < 0.9 ? 'lr' : 'tb';
+  const M = mul(adjMatrix(side.adj[layout], w, h), baseMatrix(side.shot.a, angle, layout, w, h, opt.angleScale));
+  return renderSide(side, M, Math.round(w), Math.round(h), null, opt, label, layout);
 }
 
 export { cellSize };

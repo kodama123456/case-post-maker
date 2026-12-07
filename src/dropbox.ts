@@ -243,7 +243,7 @@ export async function thumbnails(paths: string[], onProgress?: (done: number) =>
 
 // ---------- 患者フォルダ ----------
 /** フォルダ名の先頭の院の略称 → 表示名 */
-const CLINIC_LABEL: Record<string, string> = { 銀: '銀座', 池: '池袋', 福: '福岡' };
+const CLINIC_LABEL: Record<string, string> = { 銀: '銀座', 池: '池袋', 福: '福岡', 新: '新宿', 心: '心斎橋' };
 export const clinicLabel = (c: string) => CLINIC_LABEL[c] ?? c;
 
 const nfkc = (x: string) => x.normalize('NFKC');
