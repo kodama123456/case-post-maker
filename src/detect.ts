@@ -57,6 +57,8 @@ export interface Analysis {
   needsCheck: boolean;
   /** 人物領域マスク（解析解像度）。広げてぼかし済み 0〜255 */
   mask: Uint8ClampedArray;
+  /** 人物らしさ（解析モデルの確からしさ 0〜255、広げていない）。背景透過の基準 */
+  conf: Uint8ClampedArray;
   maskW: number;
   maskH: number;
   /** 黒幕の明るさ（これ以下を真っ黒にする） */
@@ -160,6 +162,60 @@ const EYE_B = [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 
 const CHIN = 152;
 const ANALYSIS_MAX = 1024;
 
+/** 時計回りに deg 度回した画像 */
+export function rotated(src: HTMLCanvasElement | HTMLImageElement, deg: 0 | 90 | 180 | 270, max = Infinity): HTMLCanvasElement {
+  const sw = 'naturalWidth' in src ? src.naturalWidth : src.width;
+  const sh = 'naturalHeight' in src ? src.naturalHeight : src.height;
+  const k = Math.min(1, max / Math.max(sw, sh));
+  const w = Math.round(sw * k), h = Math.round(sh * k);
+  const c = document.createElement('canvas');
+  const side = deg === 90 || deg === 270;
+  c.width = side ? h : w;
+  c.height = side ? w : h;
+  const g = c.getContext('2d')!;
+  g.imageSmoothingQuality = 'high';
+  g.translate(c.width / 2, c.height / 2);
+  g.rotate((deg * Math.PI) / 180);
+  g.drawImage(src, -w / 2, -h / 2, w, h);
+  return c;
+}
+
+/**
+ * 写真の中身が横倒し・逆さま（カメラを縦にして撮ったのに向きの情報がない等）かを調べ、
+ * 顔がまっすぐ立つように時計回りに回す角度を返す。撮影データの縦横（向きの情報）とは関係なく、写っている顔で決める。
+ * 顔ランドマークが取れて目が水平に近い向きを最優先。取れない向き（横顔など）は顔検出の確からしさで比べ、
+ * 元の向きより明らかに確かなときだけ回す。
+ */
+export function uprightRotation(src: HTMLCanvasElement): 0 | 90 | 180 | 270 {
+  if (!tasks) throw new Error('models not loaded');
+  const probe = (deg: 0 | 90 | 180 | 270) => {
+    const c = rotated(src, deg, 640);
+    const fd = tasks!.face.detect(c).detections[0];
+    const score = fd?.categories?.[0]?.score ?? 0;
+    const fl = tasks!.lm.detect(c).faceLandmarks[0];
+    let level = false;
+    if (fl) {
+      const l = fl[33], r = fl[263];
+      const roll = (Math.atan2((r.y - l.y) * c.height, (r.x - l.x) * c.width) * 180) / Math.PI;
+      // 目尻どうしを結ぶ線が水平に近い（左右どちら向きでも ±45° 以内）
+      level = Math.abs(roll) < 45 || Math.abs(roll) > 135;
+      // 鼻が目より下にある（逆さまではない）
+      if (level) level = fl[1].y > (l.y + r.y) / 2;
+    }
+    return { deg, score, level };
+  };
+  const p0 = probe(0);
+  // まっすぐ写っている顔は顔検出の確からしさが高い。高ければほかの向きは調べない
+  if (p0.level && p0.score >= 0.9) return 0;
+  const rest = ([90, 270, 180] as const).map(probe);
+  // 逆さまの顔でも、ランドマークは「まっすぐの顔」として取れてしまうことがあるので、確からしさで比べる
+  const lv = rest.filter((p) => p.level).sort((a, b) => b.score - a.score)[0];
+  if (lv && lv.score > 0.5 && (!p0.level || lv.score > p0.score + 0.08)) return lv.deg;
+  if (p0.level) return 0;
+  const best = rest.sort((a, b) => b.score - a.score)[0];
+  return best.score > p0.score + 0.15 ? best.deg : 0;
+}
+
 /** src: 縮小済みの元写真（キャンバス） */
 export function analyze(src: HTMLCanvasElement): Analysis {
   if (!tasks) throw new Error('models not loaded');
@@ -178,7 +234,11 @@ export function analyze(src: HTMLCanvasElement): Analysis {
   const segRes = tasks.seg.segment(small);
   const conf = segRes.confidenceMasks![0].getAsFloat32Array();
   const raw = new Uint8Array(aw * ah);
-  for (let i = 0; i < raw.length; i++) raw[i] = conf[i] > 0.5 ? 1 : 0;
+  const confB = new Uint8ClampedArray(aw * ah);
+  for (let i = 0; i < raw.length; i++) {
+    raw[i] = conf[i] > 0.5 ? 1 : 0;
+    confB[i] = conf[i] * 255;
+  }
   segRes.close();
 
   // 黒幕の明るさ（背景の 99 パーセンタイル + 4）
@@ -205,8 +265,27 @@ export function analyze(src: HTMLCanvasElement): Analysis {
   // 顔
   const fd = tasks.face.detect(small).detections[0];
   const lmRes = tasks.lm.detect(small);
-  const fl = lmRes.faceLandmarks[0];
-  const mtx = lmRes.facialTransformationMatrixes?.[0]?.data;
+  let fl = lmRes.faceLandmarks[0];
+  let mtx = lmRes.facialTransformationMatrixes?.[0]?.data;
+  // 横顔などで顔が小さく写っていると、写真全体からは顔ランドマークが取れないことがある。
+  // 顔検出の枠のまわりを切り出して大きくし、もう一度試す（取れれば横顔も正面と同じ精度で大きさ・位置をそろえられる）
+  if (!fl && fd?.boundingBox) {
+    const b = fd.boundingBox;
+    const s = Math.max(b.width, b.height) * 2.4;
+    const cx0 = Math.max(0, b.originX + b.width / 2 - s / 2);
+    const cy0 = Math.max(0, b.originY + b.height / 2 - s / 2);
+    const cw = Math.min(aw - cx0, s), ch = Math.min(ah - cy0, s);
+    const kk = 512 / Math.max(cw, ch);
+    const crop = document.createElement('canvas');
+    crop.width = Math.round(cw * kk);
+    crop.height = Math.round(ch * kk);
+    crop.getContext('2d')!.drawImage(small, cx0, cy0, cw, ch, 0, 0, crop.width, crop.height);
+    const r2 = tasks.lm.detect(crop);
+    if (r2.faceLandmarks[0]) {
+      fl = r2.faceLandmarks[0].map((q) => ({ ...q, x: (cx0 + q.x * cw) / aw, y: (cy0 + q.y * ch) / ah }));
+      mtx = r2.facialTransformationMatrixes?.[0]?.data;
+    }
+  }
 
   let fx: number, fy: number, fw: number, fh: number;
   const faceFound = !!fd?.boundingBox;
@@ -330,6 +409,7 @@ export function analyze(src: HTMLCanvasElement): Analysis {
     eyes,
     needsCheck,
     mask: softenMask(raw, aw, ah),
+    conf: confB,
     maskW: aw,
     maskH: ah,
     blackPoint,

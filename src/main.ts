@@ -4,7 +4,7 @@
  * 書き出しのあとは、同じ患者のまま「作るもの」に戻って続けて作れる。
  */
 import './style.css';
-import { analyze, loadModels } from './detect';
+import { analyze, loadModels, rotated, uprightRotation } from './detect';
 import { ANGLES, ANGLE_LABEL, classify, makePairs, poseDistance, type Angle, type Shot } from './classify';
 import { newSide, type Layout, type PairState, type Side } from './render';
 import { PROGRESS_OPTIONS, buildPrompt, progressText, type Progress, type PromptInput } from './prompt';
@@ -138,7 +138,7 @@ const beforeIdx = () => Math.max(0, rounds.findIndex((r) => r.isBefore && r.shot
 const afterRounds = () => rounds.map((r, i) => ({ r, i })).filter((x) => !x.r.isBefore && x.r.shots.length);
 
 /** 写真を読み込み、長辺 max px に縮小 */
-async function loadPhoto(file: File, max: number): Promise<HTMLCanvasElement> {
+async function loadPhoto(file: File, max: number, rot: 0 | 90 | 180 | 270 = 0): Promise<HTMLCanvasElement> {
   const url = URL.createObjectURL(file);
   try {
     const img = new Image();
@@ -154,7 +154,7 @@ async function loadPhoto(file: File, max: number): Promise<HTMLCanvasElement> {
     const ctx = c.getContext('2d')!;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(img, 0, 0, c.width, c.height);
-    return c;
+    return rot ? rotated(c, rot) : c;
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -194,10 +194,13 @@ async function analyzeInto(round: Round, files: File[], fetchFull: ((() => Promi
   await modelsReady;
   for (const [i, file] of files.entries()) {
     try {
-      const photo = await loadPhoto(file, 1600);
+      let photo = await loadPhoto(file, 1600);
       await tick();
+      // 写っている顔が横倒し・逆さまなら、まっすぐに起こしてから解析する（撮影データの縦横は問わない）
+      const rot = uprightRotation(photo);
+      if (rot) photo = rotated(photo, rot);
       const a = analyze(photo);
-      round.shots.push({ id: `s${++seq}`, name: file.name, file, fetchFull: fetchFull[i], photo, a, angle: classify(a) });
+      round.shots.push({ id: `s${++seq}`, name: file.name, file, fetchFull: fetchFull[i], photo, rot, a, angle: classify(a) });
     } catch (e) {
       console.error(file.name, e);
     }
@@ -455,6 +458,7 @@ async function loadRounds(p: dbx.Patient, sel: dbx.Session[]) {
   ov.remove();
   patient = p;
   made = [];
+  makeSel = null;
   prompt.procedures = p.procedures;
   prompt.scope = p.fullFace ? '全顔モニター' : '部分モニター';
   const last = [...rounds].reverse().find((r) => !r.isBefore);
@@ -477,6 +481,7 @@ function showLocal() {
     if (!localBusy && (patient || rounds.length !== 2)) {
       patient = null;
       made = [];
+      makeSel = null;
       rounds = [
         { name: 'Before', label: 'BEFORE', isBefore: true, shots: [] },
         { name: progress, label: roundLabel(progress, false), isBefore: false, shots: [] },
@@ -548,6 +553,67 @@ function showLocal() {
 // =====================================================================
 // 作るもの
 // =====================================================================
+/** 作るもの画面で選んでいるもの（患者を読み込み直すと解除） */
+let makeSel: F.MakeKind | null = null;
+
+/** 経過シートの形: 写真の枚数と出力サイズから、1マスが縦長になりすぎない列×行を選ぶ */
+function sheetShape(n: number, f: F.FinishSettings) {
+  const C = F.contentSize(f);
+  let best = { cols: Math.min(n, 4), rows: Math.ceil(n / 4), cost: Infinity };
+  for (let cols = 1; cols <= 6; cols++)
+    for (let rows = 1; rows <= 4; rows++) {
+      const empty = cols * rows - n;
+      if (empty < 0 || empty >= cols) continue;
+      const cell = C.w / cols / (C.h / rows);
+      // 顔写真が収まりやすい 4:5 前後を目安に、空きマスは少なく
+      const cost = Math.abs(Math.log(cell / 0.8)) + empty * 0.35;
+      if (cost < best.cost) best = { cols, rows, cost };
+    }
+  return { cols: best.cols, rows: best.rows };
+}
+
+/** 作るもの × 画像サイズの見本（マスの割り方） */
+function makeSchematic(k: F.MakeKind, f: F.FinishSettings, max: number) {
+  const n = rounds.filter((r) => r.shots.length).length;
+  const C = F.contentSize(f);
+  const lay: Layout = C.w / C.h < 0.7 ? 'tb' : 'lr';
+  const [cols, rows] =
+    k === 'pair' ? (lay === 'lr' ? [2, 1] : [1, 2]) : k === 'sheet' ? ((x) => [x.cols, x.rows])(sheetShape(Math.max(2, n), f)) : [1, 1];
+  const copies = k === 'singles' ? 2 : 1;
+  const kk = max / Math.max(f.size.w * copies + (copies - 1) * f.size.w * 0.08, f.size.h);
+  const W = Math.round(f.size.w * kk), H = Math.round(f.size.h * kk), gap = Math.round(f.size.w * 0.08 * kk);
+  const c = document.createElement('canvas');
+  const TW = W * copies + gap * (copies - 1);
+  c.width = TW * 2;
+  c.height = H * 2;
+  c.style.width = `${TW}px`;
+  c.style.height = `${H}px`;
+  const g = c.getContext('2d')!;
+  g.scale(2, 2);
+  for (let i = 0; i < copies; i++) {
+    const x0 = i * (W + gap);
+    g.fillStyle = '#000';
+    g.fillRect(x0, 0, W, H);
+    const cw = W / cols, ch = H / rows;
+    for (let y = 0; y < rows; y++)
+      for (let x = 0; x < cols; x++) {
+        g.fillStyle = (x + y + i) % 2 ? '#73787f' : '#5c6069';
+        // 頭の目安（マスの中の楕円）
+        const cx = x0 + (x + 0.5) * cw, cy = (y + 0.45) * ch;
+        const rx = Math.min(cw * 0.3, ch * 0.24);
+        g.beginPath();
+        g.ellipse(cx, cy, rx, rx * 1.3, 0, 0, Math.PI * 2);
+        g.fill();
+      }
+    g.strokeStyle = 'rgba(255,255,255,.28)';
+    g.lineWidth = 1;
+    for (let x = 1; x < cols; x++) (g.beginPath(), g.moveTo(x0 + x * cw, 0), g.lineTo(x0 + x * cw, H), g.stroke());
+    for (let y = 1; y < rows; y++) (g.beginPath(), g.moveTo(x0, y * ch), g.lineTo(x0 + W, y * ch), g.stroke());
+    g.strokeRect(x0 + 0.5, 0.5, W - 1, H - 1);
+  }
+  return c;
+}
+
 function showMake() {
   setScreen('make');
   const hasB = rounds.some((r) => r.isBefore && r.shots.length);
@@ -560,6 +626,7 @@ function showMake() {
     single: total ? '' : '写真がありません',
     sheet: withShots >= 2 ? '' : '撮影回が2回分以上必要です',
   };
+  if (makeSel && why[makeSel]) makeSel = null;
   const ill: Record<F.MakeKind, string> = {
     pair: '<i class="a"></i><i class="b"></i>',
     singles: '<i class="a dash"></i><i class="gap"></i><i class="b dash"></i>',
@@ -574,14 +641,59 @@ function showMake() {
   };
   const title = patient ? esc(patient.kana || patient.karte) : '端末の写真';
   app.replaceChildren(h(topBar(backBtn(), title)), h(prog(1)));
+  app.append(h(`<h2 class="sect">作るもの</h2>`));
   const grid = h(`<div class="makes"></div>`);
   (['pair', 'singles', 'single', 'sheet'] as F.MakeKind[]).forEach((k) => {
-    const b = h(`<button class="make" ${why[k] ? 'disabled' : ''}><span class="ill ${k}">${ill[k]}</span><b>${F.MAKE_LABEL[k]}</b>
+    const on = makeSel === k;
+    const b = h(`<button class="make ${on ? 'on' : ''}" aria-pressed="${on}" ${why[k] ? 'disabled' : ''}><span class="ill ${k}">${ill[k]}</span><b>${F.MAKE_LABEL[k]}</b>
       <small>${why[k] || sub[k]}</small></button>`);
-    b.onclick = () => startMake(k);
+    b.onclick = () => {
+      if (makeSel === k) return;
+      makeSel = k;
+      kind = k;
+      const t = F.defaultTemplate(templates, k);
+      fin = F.cloneFinish(t.settings);
+      finFrom = t;
+      showMake();
+    };
     grid.append(b);
   });
   app.append(grid);
+
+  // 画像サイズ（作るものを選ぶと出る。顔の大きさはこのサイズを基準に決まる。仕上げでも変えられる）
+  if (makeSel) {
+    const presets = F.SIZE_PRESETS.filter((p) => F.PRESETS_FOR[makeSel!].includes(p.id));
+    const sz = h(`<section class="card makesize"><h2 class="sect">画像サイズ<span class="note">${fin.size.w}×${fin.size.h}${makeSel === 'singles' ? '（1枚ごと）' : ''}</span></h2>
+      <div class="makesize-b"><div class="makesize-pv"></div><div class="makesize-c">
+      <div class="chips wrap">${presets
+        .map((p) => `<button class="chip ${fin.size.preset === p.id ? 'on' : ''}" data-size="${p.id}">${p.label}<small>${p.w}×${p.h}</small></button>`)
+        .join('')}<button class="chip ${fin.size.preset === 'custom' ? 'on' : ''}" data-size="custom">カスタム</button></div>
+      <div class="wh ${fin.size.preset === 'custom' ? '' : 'hidden'}"><label>幅<input id="sw" type="number" inputmode="numeric" min="100" max="4000" value="${fin.size.w}"></label>
+      <span>×</span><label>高さ<input id="shh" type="number" inputmode="numeric" min="100" max="4000" value="${fin.size.h}"></label><span class="note">px</span></div>
+      <p class="note">仕上げの画面でも変えられます。</p></div></div></section>`);
+    $('.makesize-pv', sz).append(makeSchematic(makeSel, fin, 150));
+    app.append(sz);
+    $$<HTMLButtonElement>('[data-size]', sz).forEach((b) => {
+      b.onclick = () => {
+        const id = b.dataset.size!;
+        const p = F.SIZE_PRESETS.find((x) => x.id === id);
+        fin.size = p ? { w: p.w, h: p.h, preset: id } : { ...fin.size, preset: 'custom' };
+        showMake();
+      };
+    });
+    const sw = $<HTMLInputElement>('#sw', sz), shh = $<HTMLInputElement>('#shh', sz);
+    sw.onchange = shh.onchange = () => {
+      const w = Math.min(4000, Math.max(100, Number(sw.value) || fin.size.w));
+      const hh = Math.min(4000, Math.max(100, Number(shh.value) || fin.size.h));
+      fin.size = { w, h: hh, preset: 'custom' };
+      showMake();
+    };
+  }
+  app.append(
+    h(`<div class="foot"><button class="btn" id="next" ${makeSel ? '' : 'disabled'}>${makeSel ? `写真を選ぶ ${icon('chev', 18)}` : '作るものを選んでください'}</button></div>`),
+  );
+  $('#next').onclick = () => makeSel && startMake(makeSel);
+
   if (made.length) {
     app.append(h(`<h2 class="sect">${patient ? 'この患者で' : 'ここで'}作ったもの</h2>`));
     app.append(
@@ -593,11 +705,9 @@ function showMake() {
   $('#back').onclick = () => (patient ? showPatient(patient) : showLocal());
 }
 
+/** 作るもの・画像サイズを決めたあと、写真の選択へ（fin はすでに作るものの型＋選んだサイズ） */
 function startMake(k: F.MakeKind) {
   kind = k;
-  const t = F.defaultTemplate(templates, k);
-  fin = F.cloneFinish(t.settings);
-  finFrom = t;
   if (k === 'pair' || k === 'singles') {
     if (afterIdx < 0 || !rounds[afterIdx] || rounds[afterIdx].isBefore || !rounds[afterIdx].shots.length) afterIdx = afterRounds().at(-1)!.i;
     buildPairs();
@@ -646,7 +756,7 @@ function previewOf(item: F.Item, maxW = 520) {
   // 小さい出力（キャンペーン小窓など）は等倍まで、大きい出力は画面に収まる大きさで
   const scale = Math.min(1, maxW / (fin.size.w * (item.kind === 'singles' ? 2.05 : 1)), 900 / fin.size.h);
   const outs = F.renderItem(item, fin, base(), scale);
-  const wrap = h(`<div class="pv ${item.kind === 'singles' ? 'two' : ''}"></div>`);
+  const wrap = h(`<div class="pv ${item.kind === 'singles' ? 'duo' : ''}"></div>`);
   outs.forEach((c) => wrap.append(c));
   return wrap;
 }
@@ -900,7 +1010,7 @@ function initSheet() {
   const angle = ang.includes('front') ? 'front' : ang[0] ?? 'front';
   const picks = pickSheet(angle);
   const n = Math.max(1, picks.length);
-  sheet = { angle, picks, cols: Math.min(n, 4), rows: Math.ceil(n / 4), showLabels: true, labels: defaultLabels(picks) };
+  sheet = { angle, picks, ...sheetShape(n, fin), showLabels: true, labels: defaultLabels(picks) };
   sheetSel = 0;
 }
 const sheetItem = (): F.Item => ({
@@ -936,6 +1046,26 @@ function showSheet() {
   }
   pv.append(grid);
   L.append(pv);
+  // 選んだマスの写真の候補（その撮影回の写真を、同じ向きを先頭に並べる。タップで差し替え）
+  const cur0 = s.picks[sheetSel];
+  if (cur0) {
+    const list = rounds[cur0.round].shots
+      .slice()
+      .sort((x, y) => (x.angle === s.angle ? 0 : 1) - (y.angle === s.angle ? 0 : 1) || poseDistance(x, cur0.side.shot) - poseDistance(y, cur0.side.shot));
+    const cand = h(`<div class="cands"><div class="cands-h">${icon('swap', 14)}<b>${sheetSel + 1}番目のマス（${esc(shortLabel(rounds[cur0.round]))}）の写真</b><span class="note">タップで差し替え</span></div><div class="cands-row"></div></div>`);
+    const row = $('.cands-row', cand);
+    for (const sh of list) {
+      const b = h(`<button class="pick ${sh === cur0.side.shot ? 'on' : ''}" aria-pressed="${sh === cur0.side.shot}"><span>${ANGLE_LABEL[sh.angle]}</span></button>`);
+      b.prepend(thumb(sh, 120));
+      b.onclick = () => {
+        if (sh === cur0.side.shot) return;
+        cur0.side = newSide(sh);
+        showSheet();
+      };
+      row.append(b);
+    }
+    L.append(cand);
+  }
   if (s.picks.length > n) L.append(h(`<p class="note warnTxt">${s.picks.length - n}枚がシートに入りきっていません。列か行を増やしてください。</p>`));
   // 撮影回の帯（使う回の切り替え）
   const strip = h(`<div class="strip"></div>`);
@@ -978,8 +1108,7 @@ function showSheet() {
       h(`<section class="card ctl"><h3 class="ctl-h">${icon('photos', 16)}${sheetSel + 1}番目のマス<span class="note">${esc(shortLabel(rounds[cur.round]))}</span></h3>
         <div class="chips">
           <button class="chip" data-mv="-1" ${sheetSel === 0 ? 'disabled' : ''} aria-label="前へ">${icon('left', 16)}前へ</button>
-          <button class="chip" data-mv="1" ${sheetSel >= s.picks.length - 1 ? 'disabled' : ''} aria-label="後ろへ">後ろへ${icon('right', 16)}</button>
-          <button class="chip" data-swap>${icon('swap', 16)}写真を変える</button></div>
+          <button class="chip" data-mv="1" ${sheetSel >= s.picks.length - 1 ? 'disabled' : ''} aria-label="後ろへ">後ろへ${icon('right', 16)}</button></div>
         <label class="fld"><span>このマスの表記</span><input id="lab" value="${esc(s.labels[sheetSel] ?? '')}" ${s.showLabels ? '' : 'disabled'}></label></section>`),
     );
   }
@@ -1032,13 +1161,6 @@ function showSheet() {
       showSheet();
     };
   });
-  const sw = document.querySelector<HTMLButtonElement>('[data-swap]');
-  if (sw && cur)
-    sw.onclick = () =>
-      chooseShot(rounds[cur.round].shots, cur.side.shot, s.angle, shortLabel(rounds[cur.round]), (shot) => {
-        cur.side = newSide(shot);
-        showSheet();
-      });
   const lab = document.querySelector<HTMLInputElement>('#lab');
   if (lab) {
     lab.onchange = () => {
@@ -1091,7 +1213,8 @@ function editItem(item: F.Item, save: (cells: Side[]) => void, back: () => void)
     blurOn,
     colorMatch: settings.colorMatch,
     blurSize: settings.blurSize,
-    opts: (label) => F.toOptions(fin, base(), label),
+    // 枠線は仕上げで合成後に描く（調整画面では描かない）
+    opts: (label) => ({ ...F.toOptions(fin, base(), label), border: null }),
     setColorMatch: (v) => {
       settings.colorMatch = v;
       saveSettings(settings);
@@ -1427,7 +1550,7 @@ async function doExport() {
       if (s.full) continue;
       // Dropbox の写真は、書き出す分だけ元サイズをダウンロードする
       if (s.fetchFull) $('#msg', ov).textContent = `元サイズの写真をダウンロード中…（${s.name}）`;
-      s.full = await loadPhoto(s.fetchFull ? await s.fetchFull() : s.file, 3200);
+      s.full = await loadPhoto(s.fetchFull ? await s.fetchFull() : s.file, 3200, s.rot ?? 0);
     }
     for (const [n, it] of list.entries()) {
       $('#msg', ov).textContent = `高画質で書き出し中… ${n + 1} / ${list.length}`;
@@ -1714,6 +1837,7 @@ if (import.meta.env.DEV) {
     async rounds(list: { name: string; files: File[] }[]) {
       patient = null;
       made = [];
+      makeSel = null;
       rounds = list.map((r) => {
         const isB = /^before$/i.test(r.name);
         return { name: r.name, label: roundLabel(r.name, isB), isBefore: isB, shots: [] };

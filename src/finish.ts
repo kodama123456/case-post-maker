@@ -244,7 +244,7 @@ export function toOptions(f: FinishSettings, b: Base, afterLabel: string): Optio
 
 const scaleM = (m: Mat, k: number): Mat => [m[0] * k, m[1] * k, m[2] * k, m[3] * k, m[4] * k, m[5] * k];
 
-/** cells[0] を基準に、i 番目の写真の変換（基準を動かすとほかも動く） */
+/** cells[0] の顔に重ねる形で、i 番目の写真の変換（手での調整は写真ごとに独立） */
 export function cellMatrix(cells: Side[], i: number, angle: Angle, rule: Layout, CW: number, CH: number): Mat {
   const p: PairState = { angle, before: cells[0], after: cells[i] };
   return sideMatrix(p, i === 0 ? 'before' : 'after', rule, CW, CH);
@@ -256,42 +256,68 @@ export function cellXfer(cells: Side[], i: number, strength: number) {
   return colorPlan(cells[0].shot.a, cells[i].shot.a, strength).after;
 }
 
+/**
+ * 枠線: 外まわりと、写真どうしの境目を同じ太さの線で描く
+ * （マスごとに枠を描くと、隣り合うマスの線が2本重なって境目だけ太くなるため、合成したあとに1回で描く）
+ */
+function drawGrid(out: HTMLCanvasElement, cols: number, rows: number, cw: number, ch: number, border: { width: number; color: string }, scale: number) {
+  const w = border.width * scale;
+  if (w <= 0) return;
+  const g = out.getContext('2d')!;
+  g.fillStyle = border.color;
+  const W = out.width, H = out.height;
+  g.fillRect(0, 0, W, w);
+  g.fillRect(0, H - w, W, w);
+  g.fillRect(0, 0, w, H);
+  g.fillRect(W - w, 0, w, H);
+  for (let c = 1; c < cols; c++) g.fillRect(Math.round(c * cw - w / 2), 0, w, H);
+  for (let r = 1; r < rows; r++) g.fillRect(0, Math.round(r * ch - w / 2), W, w);
+}
+
 /** 写真の部分だけを描く（帯・ロゴ・文字はまだ） */
 function renderContent(item: Item, f: FinishSettings, b: Base, scale: number, part?: 'before' | 'after'): HTMLCanvasElement {
   const C = contentSize(f);
   const W = Math.round(C.w * scale), H = Math.round(C.h * scale);
   const k = cellsOf(item, f);
   const cw = Math.round(k.CW * scale), ch = Math.round(k.CH * scale);
-  const border = (o: Options): Options => (o.border ? { ...o, border: { ...o.border, width: o.border.width * scale } } : o);
+  const noBorder = (o: Options): Options => ({ ...o, border: null });
+  let out: HTMLCanvasElement;
   switch (item.kind) {
     case 'pair':
-      return renderPair(item.pair, item.layout, { ...toOptions(f, b, item.afterLabel), size: { w: C.w, h: C.h } }, scale);
+      out = renderPair(item.pair, item.layout, noBorder({ ...toOptions(f, b, item.afterLabel), size: { w: C.w, h: C.h } }), scale);
+      break;
     case 'singles': {
-      const o = border(toOptions(f, b, item.afterLabel));
+      const o = noBorder(toOptions(f, b, item.afterLabel));
       const cells = [item.pair.before, item.pair.after];
       const i = part === 'after' ? 1 : 0;
       const M = scaleM(cellMatrix(cells, i, item.pair.angle, k.rule, k.CW, k.CH), scale);
-      return renderSide(cells[i], M, W, H, cellXfer(cells, i, b.colorMatch), o, i ? item.afterLabel : 'BEFORE', k.rule);
+      out = renderSide(cells[i], M, W, H, cellXfer(cells, i, b.colorMatch), o, i ? item.afterLabel : 'BEFORE', k.rule);
+      drawGrid(out, 1, 1, W, H, f.border, scale);
+      return out;
     }
     case 'single': {
-      const o = border(toOptions(f, b, item.label));
+      const o = noBorder(toOptions(f, b, item.label));
       const M = scaleM(cellMatrix([item.side], 0, item.angle, k.rule, k.CW, k.CH), scale);
-      return renderSide(item.side, M, W, H, null, o, item.label, k.rule);
+      out = renderSide(item.side, M, W, H, null, o, item.label, k.rule);
+      drawGrid(out, 1, 1, W, H, f.border, scale);
+      return out;
     }
     case 'sheet': {
-      const out = document.createElement('canvas');
+      out = document.createElement('canvas');
       out.width = W;
       out.height = H;
       const g = out.getContext('2d')!;
-      const o = border({ ...toOptions(f, b, ''), labels: item.showLabels });
+      const o = noBorder({ ...toOptions(f, b, ''), labels: item.showLabels });
       item.cells.forEach((s, i) => {
         const M = scaleM(cellMatrix(item.cells, i, item.angle, k.rule, k.CW, k.CH), scale);
         const cell = renderSide(s, M, cw, ch, cellXfer(item.cells, i, b.colorMatch), o, item.labels[i] ?? '', k.rule);
-        g.drawImage(cell, (i % item.cols) * Math.round(k.CW * scale), Math.floor(i / item.cols) * Math.round(k.CH * scale));
+        g.drawImage(cell, (i % item.cols) * cw, Math.floor(i / item.cols) * ch);
       });
-      return out;
+      break;
     }
   }
+  drawGrid(out, k.cols, k.rows, k.CW * scale, k.CH * scale, f.border, scale);
+  return out;
 }
 
 /** 帯・ロゴ・文字を重ねて、1枚の画像に仕上げる */

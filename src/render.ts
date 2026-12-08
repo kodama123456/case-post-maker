@@ -166,14 +166,8 @@ const lmPt = (a: Analysis, i: number): P => ({ x: a.lm![i * 2], y: a.lm![i * 2 +
 /** 術後（src）を術前（dst）に重ねる変換。特徴点が足りなければ null */
 export function alignMatrix(src: Analysis, dst: Analysis): Mat | null {
   if (src.lm && dst.lm) return similarity(ALIGN_IDX.map((i) => lmPt(src, i)), ALIGN_IDX.map((i) => lmPt(dst, i)));
-  // 横顔などで顔ランドマークが取れない: 顔検出の点（目・鼻先・口・見えている側の耳）で合わせる
-  if (src.kp.length >= 6 && dst.kp.length >= 6) {
-    // 右向き（yaw＋）は本人の左耳（5）、左向きは右耳（4）が見えている
-    const ear = (a: Analysis) => (a.yaw >= 0 ? 5 : 4);
-    const pick = (a: Analysis) => [a.kp[0], a.kp[1], a.kp[2], a.kp[3], a.kp[ear(a)], a.kp[ear(a)]];
-    return similarity(pick(src), pick(dst));
-  }
-  if (src.kp.length >= 4 && dst.kp.length >= 4) return similarity(src.kp.slice(0, 4), dst.kp.slice(0, 4));
+  // 片方でも顔ランドマークが取れない: 顔検出の6点は横顔では不正確で大きさがずれるため、重ね合わせはしない
+  // （それぞれ頭の高さ（頭頂部〜顎先）で大きさをそろえる）
   return null;
 }
 
@@ -254,13 +248,12 @@ export function sideMatrix(
   CH: number,
   angleScale?: Partial<Record<Kind, number>>,
 ): Mat {
+  // 自動の位置合わせ（術後を術前の顔に重ねる）までは共通。手での調整は写真ごとに独立（ほかの写真は動かない）
   const b = p.before, a = p.after;
-  const base = mul(adjMatrix(b.adj[layout], CW, CH), baseMatrix(b.shot.a, p.angle, layout, CW, CH, angleScale));
-  if (which === 'before') return base;
+  const base = baseMatrix(b.shot.a, p.angle, layout, CW, CH, angleScale);
+  if (which === 'before') return mul(adjMatrix(b.adj[layout], CW, CH), base);
   const al = alignMatrix(a.shot.a, b.shot.a);
-  const own = al
-    ? mul(base, al)
-    : mul(adjMatrix(b.adj[layout], CW, CH), baseMatrix(a.shot.a, p.angle, layout, CW, CH, angleScale));
+  const own = al ? mul(base, al) : baseMatrix(a.shot.a, p.angle, layout, CW, CH, angleScale);
   return mul(adjMatrix(a.adj[layout], CW, CH), own);
 }
 
@@ -354,6 +347,19 @@ function canvas(w: number, h: number) {
 }
 
 const maskCache = new WeakMap<Analysis, HTMLCanvasElement>();
+const confCache = new WeakMap<Analysis, HTMLCanvasElement>();
+function confCanvas(a: Analysis) {
+  let c = confCache.get(a);
+  if (c) return c;
+  c = canvas(a.maskW, a.maskH);
+  const ctx = c.getContext('2d')!;
+  const img = ctx.createImageData(a.maskW, a.maskH);
+  for (let i = 0; i < a.conf.length; i++) img.data[i * 4 + 3] = a.conf[i];
+  ctx.putImageData(img, 0, 0);
+  confCache.set(a, c);
+  return c;
+}
+
 function maskCanvas(a: Analysis) {
   let c = maskCache.get(a);
   if (c) return c;
@@ -402,6 +408,7 @@ export function renderSide(
     const fx = xfer ? makeXfer(xfer) : null;
     const tmp = [0, 0, 0];
     let md: Uint8ClampedArray | null = null;
+    let cd: Uint8ClampedArray | null = null;
     if (cut) {
       const mk = canvas(CW, CH);
       const m = mk.getContext('2d', { willReadFrequently: true })!;
@@ -410,6 +417,14 @@ export function renderSide(
       m.setTransform(M[0] * ms, M[1] * ms, M[2] * ms, M[3] * ms, M[4], M[5]);
       m.drawImage(maskCanvas(a), 0, 0);
       md = m.getImageData(0, 0, CW, CH).data;
+      if (opt.transparent) {
+        const tr = m.getTransform();
+        m.resetTransform();
+        m.clearRect(0, 0, CW, CH);
+        m.setTransform(tr);
+        m.drawImage(confCanvas(a), 0, 0);
+        cd = m.getImageData(0, 0, CW, CH).data;
+      }
     }
     const lut = gainLut(a.blackPoint);
     for (let i = 0; i < d.length; i += 4) {
@@ -419,8 +434,27 @@ export function renderSide(
         [r, g, b] = tmp;
       }
       if (md && opt.transparent) {
-        // 背景透過: 人物の輪郭の外を透明に（色はそのまま）
-        d[i + 3] = Math.min(d[i + 3], md[i + 3]);
+        // 背景透過（黒幕が前提）: 解析モデルの「人物らしさ」をそのまま不透明度の基準にし（黒い髪も残る）、
+        // 輪郭のまわり（広げたマスクの内側）では黒幕より明るい画素も残す（細い髪・肌の縁がくっきり）。
+        // 黒幕と混ざった縁の色は、黒の分を除いて戻す。
+        const m = md[i + 3];
+        if (m === 0) d[i + 3] = 0;
+        else {
+          // モデルの境目はぼやけている（内部 256px）ので、中間の帯を狭めてくっきりさせる
+          const t = Math.min(1, Math.max(0, (cd![i + 3] / 255 - 0.4) / 0.2));
+          const base = t * t * (3 - 2 * t);
+          const l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+          const lum = Math.min(1, Math.max(0, (l - a.blackPoint) / 22)) * (m / 255);
+          // 境目の帯（base が 0〜1 の間）の暗い画素は黒幕の可能性が高いので薄くする（黒い縁取りを防ぐ）
+          const al = Math.max(base >= 1 ? 1 : base * Math.min(1, 0.35 + lum), lum);
+          if (al > 0 && al < 1) {
+            const k = 1 / Math.max(al, 0.3);
+            r = Math.min(255, r * k);
+            g = Math.min(255, g * k);
+            b = Math.min(255, b * k);
+          }
+          d[i + 3] = Math.round(Math.min(d[i + 3], al * 255));
+        }
       } else if (md) {
         const l = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2] + 0.5) | 0;
         const k = lut[l] * (md[i + 3] / 255);

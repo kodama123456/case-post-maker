@@ -1,7 +1,7 @@
 /**
  * 調整画面（A2「Live」を、作るもの全部に広げたもの）。
  * 書き出す形のまま写真を並べ（比較ペア・1枚ずつは2枚、単体は1枚、経過シートは各マス）、触った写真を選んで直接動かす。
- * 1枚目（基準）を動かすとほかの写真も一緒に動く（重ね合わせを崩さないため）。2枚目以降は、その写真だけが動く。
+ * 最初は自動で顔の大きさ・位置をそろえて並べる。手で動かすと、選んだ写真だけが動く（ほかの写真は動かない）。
  */
 import type { Ellipse } from './detect';
 import type { Angle } from './classify';
@@ -84,7 +84,7 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
   const cellHtml = (w: Which) => `<div class="ed-cell" data-w="${w}">
       <canvas width="${CW}" height="${CH}"></canvas>
       <svg viewBox="0 0 ${CW} ${CH}"></svg>
-      <span class="ed-tag sel">選択中</span><span class="ed-tag fol">${icon('link', 12)}連動</span>${N > 2 && w === 0 ? '<span class="ed-tag ref">基準</span>' : ''}</div>`;
+      <span class="ed-tag sel">選択中</span></div>`;
   const TW = ctx.CW * ctx.cols, TH = ctx.CH * ctx.rows;
   const ratio = TW / TH;
   const tabs = TABS.filter(([t]) => N > 1 || t !== 'onion');
@@ -250,12 +250,11 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
     q('.ed-nudge').hidden = sub !== 'move';
     q('.ed-dial-v').textContent = sub === 'move' ? '' : vals[sub];
     ticks.style.backgroundPositionX = `${sub === 'zoom' ? Math.log(a.zoom) * 300 : (a.rot ?? 0) * 20}px`;
-    q('.ed-who').textContent = N === 1 ? '' : sel === 0 ? `${labels[0]}（ほかも一緒に動く）` : labels[sel] ?? '';
+    q('.ed-who').textContent = N === 1 ? '' : labels[sel] ?? '';
     q<HTMLButtonElement>('[data-a="undo"]').disabled = hi === 0;
     q<HTMLButtonElement>('[data-a="redo"]').disabled = hi >= hist.length - 1;
     cells.forEach((c, w) => {
       c.box.classList.toggle('on', w === sel && N > 1);
-      c.box.classList.toggle('follow', sel === 0 && w > 0 && tab === 'tf');
     });
     qa('.ed-tab').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
     qa('.ed-panel').forEach((s) => s.classList.toggle('on', s.dataset.p === tab));

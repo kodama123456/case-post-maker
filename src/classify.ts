@@ -51,6 +51,8 @@ export interface Shot {
   fetchFull?: () => Promise<File>;
   /** 解析・プレビュー用の縮小画像（長辺 1600px）。解析の座標はこの画像が基準 */
   photo: HTMLCanvasElement;
+  /** 横倒し・逆さまを起こすために時計回りに回した角度（photo・full とも回した後の画像） */
+  rot?: 0 | 90 | 180 | 270;
   /** 書き出し用の高解像度画像（選ばれたペアだけ読み込む） */
   full?: HTMLCanvasElement;
   a: Analysis;
