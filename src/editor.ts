@@ -1,42 +1,39 @@
 /**
- * 調整画面（A2「Live」）。
- * 書き出す形のまま BEFORE と AFTER を並べ、触った方の写真を選んで直接動かす。
- * 術前を動かすと術後も一緒に動く（重ね合わせを崩さないため）。術後だけを動かすと術後だけが動く。
+ * 調整画面（A2「Live」を、作るもの全部に広げたもの）。
+ * 書き出す形のまま写真を並べ（比較ペア・1枚ずつは2枚、単体は1枚、経過シートは各マス）、触った写真を選んで直接動かす。
+ * 1枚目（基準）を動かすとほかの写真も一緒に動く（重ね合わせを崩さないため）。2枚目以降は、その写真だけが動く。
  */
 import type { Ellipse } from './detect';
-import { ANGLE_LABEL } from './classify';
-import {
-  LAYOUT,
-  NO_ADJUST,
-  apply,
-  cellSize,
-  colorPlan,
-  invDelta,
-  renderSide,
-  scaleOf,
-  sideMatrix,
-  type Adjust,
-  type Layout,
-  type Options,
-  type PairState,
-  type Side,
-} from './render';
+import type { Angle } from './classify';
+import { NO_ADJUST, apply, invDelta, renderSide, scaleOf, type Adjust, type Layout, type Options, type Side } from './render';
+import { cellMatrix, cellXfer } from './finish';
 import { icon } from './icons';
 
 export interface EditorCtx {
-  pair: PairState;
-  layout: Layout;
+  title: string;
+  sub: string;
+  angle: Angle;
+  /** 並べる写真。1枚目が基準 */
+  cells: Side[];
+  /** 写真ごとの表記（BEFORE・AFTER 6M・3M など） */
+  labels: string[];
+  cols: number;
+  rows: number;
+  /** 書き出し時の1マスの大きさ（px）と配置ルール */
+  CW: number;
+  CH: number;
+  rule: Layout;
   blurOn: boolean;
   colorMatch: number;
   blurSize: number;
-  opts: () => Options;
-  /** 色合わせの強さ（全ペア共通の設定）を保存する */
+  opts: (label: string) => Options;
+  /** 色合わせの強さ（全体の設定）を保存する */
   setColorMatch: (v: number) => void;
-  onDone: (r: { before: Side; after: Side; blurOn: boolean }) => void;
+  onDone: (r: { cells: Side[]; blurOn: boolean }) => void;
   onCancel: () => void;
 }
 
-type Which = 'before' | 'after';
+type Which = number;
 type Tab = 'tf' | 'eye' | 'color' | 'onion' | 'auto';
 type Sub = 'move' | 'zoom' | 'rot';
 
@@ -49,22 +46,23 @@ const TABS: [Tab, string, string][] = [
 ];
 
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
-const other = (w: Which): Which => (w === 'before' ? 'after' : 'before');
+
 
 export function openEditor(root: HTMLElement, ctx: EditorCtx) {
-  const p = ctx.pair;
-  const layout = ctx.layout;
-  const L = LAYOUT[layout];
+  const layout = ctx.rule;
+  const N = ctx.cells.length;
+  const labels = ctx.labels;
+  const other = (w: Which): Which => (w === 0 ? (N > 1 ? 1 : 0) : 0);
   const copy = (s: Side): Side => ({
     shot: s.shot,
     adj: { lr: { ...NO_ADJUST, ...s.adj.lr }, tb: { ...NO_ADJUST, ...s.adj.tb } },
     blurs: s.blurs.map((e) => ({ ...e })),
   });
-  const work = { before: copy(p.before), after: copy(p.after) };
+  const work = ctx.cells.map(copy);
   const color0 = ctx.colorMatch;
   let colorMatch = ctx.colorMatch;
   let blurOn = ctx.blurOn;
-  let sel: Which = 'after';
+  let sel: Which = N > 1 ? 1 : 0;
   let tab: Tab = 'tf';
   let sub: Sub = 'zoom';
   let selBlur = -1;
@@ -73,12 +71,11 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
   let onionAlpha = 0.5;
   let raw = false;
 
-  const { CW: fw, CH: fh } = cellSize(layout);
-  const k = Math.min(1, 560 / Math.max(fw, fh));
-  const CW = Math.round(fw * k);
-  const CH = Math.round(fh * k);
-  const wp = (): PairState => ({ angle: p.angle, before: work.before, after: work.after });
-  const tf = (w: Which) => sideMatrix(wp(), w, layout, CW, CH);
+  // 画面用は小さめに描く（マスが多いほど1マスを小さく）
+  const k = Math.min(1, 640 / Math.max(ctx.CW * Math.min(ctx.cols, 2), ctx.CH * Math.min(ctx.rows, 2)), 900 / Math.max(ctx.CW * ctx.cols, ctx.CH * ctx.rows));
+  const CW = Math.max(40, Math.round(ctx.CW * k));
+  const CH = Math.max(40, Math.round(ctx.CH * k));
+  const tf = (w: Which) => cellMatrix(work, w, ctx.angle, layout, CW, CH);
   const adj = (w: Which = sel): Adjust => work[w].adj[layout];
 
   // ---------- DOM ----------
@@ -87,19 +84,21 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
   const cellHtml = (w: Which) => `<div class="ed-cell" data-w="${w}">
       <canvas width="${CW}" height="${CH}"></canvas>
       <svg viewBox="0 0 ${CW} ${CH}"></svg>
-      <span class="ed-tag sel">選択中</span><span class="ed-tag fol">${icon('link', 12)}連動</span></div>`;
-  const ratio = L.w / L.h;
+      <span class="ed-tag sel">選択中</span><span class="ed-tag fol">${icon('link', 12)}連動</span>${N > 2 && w === 0 ? '<span class="ed-tag ref">基準</span>' : ''}</div>`;
+  const TW = ctx.CW * ctx.cols, TH = ctx.CH * ctx.rows;
+  const ratio = TW / TH;
+  const tabs = TABS.filter(([t]) => N > 1 || t !== 'onion');
   el.innerHTML = `
     <header class="ed-top">
       <button class="ed-ic" data-a="cancel" aria-label="キャンセル">${icon('close')}</button>
-      <div class="ed-title">${ANGLE_LABEL[p.angle]}<small>${L.label} ${L.w}×${L.h}</small></div>
+      <div class="ed-title">${ctx.title}<small>${ctx.sub}</small></div>
       <button class="ed-ic" data-a="undo" aria-label="取り消す">${icon('undo')}</button>
       <button class="ed-ic" data-a="redo" aria-label="やり直す">${icon('redo')}</button>
       <button class="ed-ok" data-a="done" aria-label="完了">${icon('check', 24)}</button>
     </header>
     <div class="ed-stage">
-      <div class="ed-canvas ${layout}" style="aspect-ratio:${L.w}/${L.h};width:min(100cqw, calc(100cqh * ${ratio.toFixed(4)}))">
-        ${cellHtml('before')}${cellHtml('after')}
+      <div class="ed-canvas" style="display:grid;grid-template-columns:repeat(${ctx.cols},minmax(0,1fr));aspect-ratio:${Math.round(TW)}/${Math.round(TH)};width:min(100cqw, calc(100cqh * ${ratio.toFixed(4)}))">
+        ${work.map((_, i) => cellHtml(i)).join('')}
       </div>
       <span class="ed-badge">${icon('compare', 14)}色補正なし</span>
       <button class="ed-cmp" data-hold aria-label="押している間、色補正なしで表示">${icon('compare')}</button>
@@ -146,10 +145,10 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
         <h3 class="ed-h">${icon('wand', 16)}自動配置に戻す</h3>
         <div class="ed-chips">
           <button class="ed-chip wide" data-a="autoSel">${icon('wand', 20)}<span data-v="autoSel"></span></button>
-          <button class="ed-chip wide" data-a="autoAll"><span>両方</span></button>
+          ${N > 1 ? '<button class="ed-chip wide" data-a="autoAll"><span>すべて</span></button>' : ''}
         </div>
       </section>
-      <nav class="ed-tabs">${TABS.map(
+      <nav class="ed-tabs">${tabs.map(
         ([t, ic, lab]) => `<button class="ed-tab" data-tab="${t}">${icon(ic, 24)}<span>${lab}</span></button>`,
       ).join('')}</nav>
     </div>`;
@@ -157,22 +156,18 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
 
   const q = <T extends Element = HTMLElement>(s: string) => el.querySelector(s) as T;
   const qa = <T extends Element = HTMLElement>(s: string) => [...el.querySelectorAll(s)] as T[];
-  const cells = {} as Record<Which, { box: HTMLElement; cv: HTMLCanvasElement; g: CanvasRenderingContext2D; svg: SVGSVGElement }>;
-  for (const w of ['before', 'after'] as Which[]) {
+  const cells = work.map((_, w) => {
     const box = q(`.ed-cell[data-w="${w}"]`);
     const cv = box.querySelector('canvas')!;
-    cells[w] = { box, cv, g: cv.getContext('2d')!, svg: box.querySelector('svg')! };
-  }
+    return { box, cv, g: cv.getContext('2d')!, svg: box.querySelector('svg')! as SVGSVGElement };
+  });
+  if (N === 1) q('[data-p="onion"]').remove();
   const canvasBox = q('.ed-canvas');
   const dial = q('.ed-dial');
   const ticks = q('.ed-ticks');
 
   // ---------- 履歴（取り消し・やり直し） ----------
-  const snap = () =>
-    JSON.stringify({
-      b: { adj: work.before.adj, blurs: work.before.blurs },
-      a: { adj: work.after.adj, blurs: work.after.blurs },
-    });
+  const snap = () => JSON.stringify(work.map((s) => ({ adj: s.adj, blurs: s.blurs })));
   const hist = [snap()];
   let hi = 0;
   const commit = () => {
@@ -184,36 +179,37 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
     redraw();
   };
   const restore = (s: string) => {
-    const o = JSON.parse(s);
-    work.before.adj = o.b.adj;
-    work.before.blurs = o.b.blurs;
-    work.after.adj = o.a.adj;
-    work.after.blurs = o.a.blurs;
+    const o = JSON.parse(s) as { adj: Side['adj']; blurs: Side['blurs'] }[];
+    o.forEach((x, i) => {
+      work[i].adj = x.adj;
+      work[i].blurs = x.blurs;
+    });
     selBlur = -1;
     redraw();
   };
 
   // ---------- 描画 ----------
-  const dirty: Record<Which, boolean> = { before: true, after: true };
+  const dirty = work.map(() => true);
   let raf = 0;
   /** w を変えたら、描き直しが必要な枠に印を付ける */
   const redraw = (w?: Which) => {
-    if (!w || w === 'before' || onion) dirty.before = dirty.after = true;
+    if (w === undefined || w === 0 || onion) dirty.fill(true);
     else dirty[w] = true;
     if (!raf) raf = requestAnimationFrame(draw);
   };
   const render = (w: Which) => {
     const { g, svg } = cells[w];
-    const plan = colorPlan(work.before.shot.a, work.after.shot.a, raw ? 0 : colorMatch);
-    const o: Options = { ...ctx.opts(), blurOn, colorMatch: raw ? 0 : colorMatch };
+    const strength = raw ? 0 : colorMatch;
+    const o: Options = { ...ctx.opts(labels[w] ?? ''), blurOn, colorMatch: strength };
+    if (o.border) o.border = { ...o.border, width: o.border.width * k };
     const M = tf(w);
-    const label = w === 'before' ? 'BEFORE' : o.afterLabel;
     g.globalAlpha = 1;
-    g.drawImage(renderSide(work[w], M, CW, CH, plan[w], o, label, layout), 0, 0);
-    if (onion && w === sel) {
+    g.clearRect(0, 0, CW, CH);
+    g.drawImage(renderSide(work[w], M, CW, CH, cellXfer(work, w, strength), o, labels[w] ?? '', layout), 0, 0);
+    if (onion && w === sel && N > 1) {
       const ow = other(w);
       g.globalAlpha = onionAlpha;
-      g.drawImage(renderSide(work[ow], tf(ow), CW, CH, plan[ow], { ...o, blurOn: false, labels: false }, '', layout), 0, 0);
+      g.drawImage(renderSide(work[ow], tf(ow), CW, CH, cellXfer(work, ow, strength), { ...o, blurOn: false, labels: false, border: null }, '', layout), 0, 0);
       g.globalAlpha = 1;
     }
     // ぼかしの枠（目元を開いている時だけ、選んだ写真に出す）
@@ -231,7 +227,7 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
   };
   const draw = () => {
     raf = 0;
-    for (const w of ['before', 'after'] as Which[]) {
+    for (let w = 0; w < N; w++) {
       if (dirty[w]) {
         render(w);
         dirty[w] = false;
@@ -254,13 +250,13 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
     q('.ed-nudge').hidden = sub !== 'move';
     q('.ed-dial-v').textContent = sub === 'move' ? '' : vals[sub];
     ticks.style.backgroundPositionX = `${sub === 'zoom' ? Math.log(a.zoom) * 300 : (a.rot ?? 0) * 20}px`;
-    q('.ed-who').textContent = sel === 'before' ? 'BEFORE（AFTERも一緒に動く）' : 'AFTER';
+    q('.ed-who').textContent = N === 1 ? '' : sel === 0 ? `${labels[0]}（ほかも一緒に動く）` : labels[sel] ?? '';
     q<HTMLButtonElement>('[data-a="undo"]').disabled = hi === 0;
     q<HTMLButtonElement>('[data-a="redo"]').disabled = hi >= hist.length - 1;
-    for (const w of ['before', 'after'] as Which[]) {
-      cells[w].box.classList.toggle('on', w === sel);
-      cells[w].box.classList.toggle('follow', sel === 'before' && w === 'after' && tab === 'tf');
-    }
+    cells.forEach((c, w) => {
+      c.box.classList.toggle('on', w === sel && N > 1);
+      c.box.classList.toggle('follow', sel === 0 && w > 0 && tab === 'tf');
+    });
     qa('.ed-tab').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
     qa('.ed-panel').forEach((s) => s.classList.toggle('on', s.dataset.p === tab));
     // 目元
@@ -280,12 +276,14 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
     el.classList.toggle('raw', raw);
     qa('[data-hold]').forEach((b) => b.classList.toggle('on', raw));
     // 重ね
-    q<HTMLInputElement>('[data-c="onionOn"]').checked = onion > 0;
-    q('[data-v="onionLabel"]').textContent = `${sel === 'before' ? 'BEFORE' : 'AFTER'}に${sel === 'before' ? 'AFTER' : 'BEFORE'}を重ねる`;
-    q<HTMLInputElement>('[data-c="onion"]').value = String(onionAlpha);
-    q<HTMLInputElement>('[data-c="onion"]').disabled = !onion;
-    q('[data-v="onion"]').textContent = `${Math.round(onionAlpha * 100)}%`;
-    q('[data-v="autoSel"]').textContent = sel === 'before' ? 'BEFORE' : 'AFTER';
+    if (N > 1) {
+      q<HTMLInputElement>('[data-c="onionOn"]').checked = onion > 0;
+      q('[data-v="onionLabel"]').textContent = `${labels[sel] || '選んだ写真'}に${labels[other(sel)] || 'もう一方'}を重ねる`;
+      q<HTMLInputElement>('[data-c="onion"]').value = String(onionAlpha);
+      q<HTMLInputElement>('[data-c="onion"]').disabled = !onion;
+      q('[data-v="onion"]').textContent = `${Math.round(onionAlpha * 100)}%`;
+    }
+    q('[data-v="autoSel"]').textContent = N === 1 ? 'この写真' : labels[sel] || 'この写真';
   };
 
   const select = (w: Which) => {
@@ -330,7 +328,7 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
   canvasBox.onpointerdown = (ev) => {
     if (pts.size === 0) {
       const box = (ev.target as Element).closest<HTMLElement>('.ed-cell');
-      if (box) select(box.dataset.w as Which);
+      if (box) select(Number(box.dataset.w));
     }
     canvasBox.setPointerCapture(ev.pointerId);
     pts.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
@@ -542,15 +540,17 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
   };
   colorIn.onchange = () => ctx.setColorMatch(colorMatch);
 
-  q<HTMLInputElement>('[data-c="onionOn"]').onchange = (e) => {
-    onion = (e.target as HTMLInputElement).checked ? 1 : 0;
-    redraw();
-  };
-  const onionIn = q<HTMLInputElement>('[data-c="onion"]');
-  onionIn.oninput = () => {
-    onionAlpha = Number(onionIn.value);
-    redraw();
-  };
+  if (N > 1) {
+    q<HTMLInputElement>('[data-c="onionOn"]').onchange = (e) => {
+      onion = (e.target as HTMLInputElement).checked ? 1 : 0;
+      redraw();
+    };
+    const onionIn = q<HTMLInputElement>('[data-c="onion"]');
+    onionIn.oninput = () => {
+      onionAlpha = Number(onionIn.value);
+      redraw();
+    };
+  }
 
   const reset = (w: Which) => {
     work[w].adj[layout] = { ...NO_ADJUST };
@@ -561,12 +561,12 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
     selBlur = -1;
     commit();
   };
-  q('[data-a="autoAll"]').onclick = () => {
-    reset('before');
-    reset('after');
-    selBlur = -1;
-    commit();
-  };
+  if (N > 1)
+    q('[data-a="autoAll"]').onclick = () => {
+      work.forEach((_, i) => reset(i));
+      selBlur = -1;
+      commit();
+    };
 
   q('[data-a="undo"]').onclick = () => {
     if (hi > 0) restore(hist[--hi]);
@@ -580,7 +580,7 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
   };
   q('[data-a="done"]').onclick = () => {
     if (colorMatch !== color0) ctx.setColorMatch(colorMatch);
-    ctx.onDone({ before: work.before, after: work.after, blurOn });
+    ctx.onDone({ cells: work, blurOn });
   };
 
   draw();
