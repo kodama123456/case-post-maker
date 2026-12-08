@@ -6,6 +6,8 @@ testdata/
 *.HEIC
 *.png
 !public/icons/*.png
+# アプリ同梱のロゴ（クリニックの公開ロゴ。患者写真ではない）
+!public/logos/*.png
 .DS_Store
 node_modules/
 dist/
