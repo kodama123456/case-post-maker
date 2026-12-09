@@ -43,9 +43,10 @@ export function isFullFace(folder: string) {
   return folder.startsWith('【全顔】');
 }
 
-export function buildPrompt(p: PromptInput) {
+/** official: 術式マスタで当たった正式名（「、」区切り）。あれば略称の後ろに括弧で添える */
+export function buildPrompt(p: PromptInput, official = '') {
   return [
-    `【術式】${p.procedures}`,
+    `【術式】${p.procedures}${official ? `（正式名：${official}）` : ''}`,
     `【経過】術前／${p.progress}`,
     `【属性】${p.sex}・${p.scope}・他院修正${p.revision ? 'あり' : 'なし'}`,
     `【悩み】${p.concern}`,

@@ -13,6 +13,7 @@ import * as dbx from './dropbox';
 import { openEditor } from './editor';
 import { icon } from './icons';
 import * as F from './finish';
+import * as MS from './master';
 
 const BASE = import.meta.env.BASE_URL;
 const app = document.getElementById('app')!;
@@ -296,6 +297,7 @@ function showTop(error = '') {
     <button class="tool" data-t="prompt">${icon('copy', 22)}<b>依頼文</b><small>ChatGPT に貼る</small></button>
     <button class="tool" data-t="tpl">${icon('layers', 22)}<b>テンプレート</b><small>書き出しの型</small></button>
     <button class="tool" data-t="logo">${icon('logo', 22)}<b>ロゴ・素材</b><small>形と色</small></button>
+    <button class="tool" data-t="master">${icon('text', 22)}<b>術式マスタ</b><small>正式名・価格・リスク</small></button>
     <button class="tool" data-t="local">${icon('photos', 22)}<b>端末の写真</b><small>から作る</small></button></div>`);
   home.append(tools);
   $$('.tool', tools).forEach((b) => {
@@ -305,6 +307,7 @@ function showTop(error = '') {
       if (t === 'tpl') showTemplates();
       if (t === 'logo') showLogos();
       if (t === 'local') showLocal();
+      if (t === 'master') showMaster();
     };
   });
   home.append(h(`<p class="note center">${icon('lock', 14)}写真はこの端末の中だけで処理し、外部には送信しません。</p>`));
@@ -460,6 +463,7 @@ async function loadRounds(p: dbx.Patient, sel: dbx.Session[]) {
   made = [];
   makeSel = null;
   prompt.procedures = p.procedures;
+  void MS.loadMaster();
   prompt.scope = p.fullFace ? '全顔モニター' : '部分モニター';
   const last = [...rounds].reverse().find((r) => !r.isBefore);
   const pr = last && PROGRESS_OPTIONS.find((o) => o.value.toLowerCase() === last.name.toLowerCase().replace(/\s/g, ''));
@@ -1316,10 +1320,15 @@ async function showFinish() {
   const bandPanel = `<div class="rowx"><span>ロゴの帯を付ける</span><button class="chip tgl" id="bandOn" aria-pressed="${fin.band.on}">${fin.band.on ? '付ける' : '付けない'}</button></div>
     ${swatches(fin.band.color, 'data-bandc')}
     <label class="slrow">${icon('band', 16)}<span>高さ</span><input type="range" id="bandR" min="0.05" max="0.22" step="0.01" value="${fin.band.ratio}"><small>${Math.round(fin.band.ratio * 100)}%</small></label>`;
+  // 術式マスタに当たった術式の正式名・サブタイトルを、文字の候補として出す
+  const textCands = [...new Set(procRows().flatMap((r) => [r.name, r.subtitle]).filter(Boolean))];
+  const allNames = procRows().map((r) => r.name).join('＋');
+  if (allNames && procRows().length > 1) textCands.unshift(allNames);
   const tpos: [F.TextPos, string][] = [['top', '上'], ['bottom', '下'], ['tl', '左上'], ['tr', '右上'], ['bl', '左下'], ['br', '右下']];
   const textPanel = `${fin.texts
     .map(
       (t, i) => `<div class="txt" data-ti="${i}"><div class="rowx"><input class="ti" value="${esc(t.text)}" placeholder="術式名・院名など" aria-label="文字"><button class="ib sm" data-tdel aria-label="この文字を消す">${icon('trash', 16)}</button></div>
+      ${textCands.length ? `<div class="chips wrap cand">${textCands.map((c, k) => `<button class="chip sm" data-tcand="${k}">${esc(c)}</button>`).join('')}</div>` : ''}
       <label class="slrow">${icon('type', 16)}<span>大きさ</span><input type="range" class="tsz" min="2" max="10" step="0.25" value="${t.size}"><small>${t.size}</small></label>
       ${swatches(t.color, 'data-tc')}
       <div class="chips wrap">${tpos.map(([v, l]) => `<button class="chip ${t.pos === v ? 'on' : ''}" data-tpos="${v}">${l}</button>`).join('')}</div></div>`,
@@ -1420,6 +1429,7 @@ async function showFinish() {
     const ti = $<HTMLInputElement>('.ti', el);
     ti.oninput = () => ((t.text = ti.value), drawPv());
     ti.onchange = update;
+    $$<HTMLButtonElement>('[data-tcand]', el).forEach((b) => (b.onclick = () => ((t.text = textCands[Number(b.dataset.tcand)]), update())));
     $('[data-tdel]', el).onclick = () => (fin.texts.splice(fin.texts.indexOf(t), 1), update());
     const tsz = $<HTMLInputElement>('.tsz', el);
     tsz.oninput = () => ((t.size = Number(tsz.value)), drawPv());
@@ -1429,7 +1439,8 @@ async function showFinish() {
     $$<HTMLButtonElement>('[data-tpos]', el).forEach((b) => (b.onclick = () => ((t.pos = b.dataset.tpos as F.TextPos), update())));
   });
   $('#tadd').onclick = () => {
-    fin.texts.push({ text: patient?.procedures ? patient.procedures.replace(/_/g, ' ') : '', size: 4.5, color: '#ffffff', pos: 'top' });
+    const rows = procRows();
+    fin.texts.push({ text: rows.length ? rows.map((r) => r.name).join('＋') : patient?.procedures ? patient.procedures.replace(/_/g, ' ') : '', size: 4.5, color: '#ffffff', pos: 'top' });
     update();
   };
   $$<HTMLButtonElement>('[data-bg]').forEach((b) => (b.onclick = () => ((fin.bg = b.dataset.bg as F.FinishSettings['bg']), update())));
@@ -1732,6 +1743,73 @@ async function showLogos() {
 }
 
 // =====================================================================
+// 術式マスタ
+// =====================================================================
+/** いまの患者（なければ依頼文の術式）に当たる術式マスタの行 */
+function procRows() {
+  return MS.matchedRows(MS.matchProcedures(patient?.procedures || prompt.procedures));
+}
+
+function showMaster() {
+  setScreen('master');
+  const m = MS.master();
+  const err = MS.masterError();
+  app.replaceChildren(h(topBar(backBtn('TOP へ'), '術式マスタ', `<button class="ib" id="reload" aria-label="Dropbox から読み直す">${icon('refresh')}</button>`)));
+  $('#back').onclick = () => showTop();
+  if (err) app.append(h(alertBox(err + (m ? '。前回読み込んだ内容を表示しています。' : ''))));
+  app.append(
+    h(`<p class="note">フォルダ名の略称（鼻フル(肋) など）を、投稿での正式名・価格・リスク文に置き換える表です。Dropbox の <b>症例写真/${MS.MASTER_DIR}/${MS.MASTER_FILE}</b> を運用担当が Excel で直し、アプリは開くたびに読み込みます。</p>`),
+  );
+  if (!m) {
+    app.append(h(`<section class="card"><p>まだ読み込んでいません。${dbx.isLoggedIn() ? '右上のボタンで Dropbox から読み込みます。' : 'Dropbox にログインすると読み込めます。'}</p></section>`));
+  } else {
+    const nOk = m.rows.filter((r) => r.checked).length;
+    app.append(
+      h(`<p class="note">${m.rows.length} 件（確認済み ${nOk} 件）・${dateLabel(m.loadedAt)} ${new Date(m.loadedAt).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })} に ${m.from.startsWith('/') ? 'Dropbox' : '端末のファイル'}から読み込み</p>`),
+    );
+    const list = h(`<div class="mlist"></div>`);
+    for (const r of m.rows)
+      list.append(
+        h(`<section class="card mrow ${r.checked ? '' : 'warn'}">
+          <div class="rowx"><b>${esc(r.name)}</b><span class="stat ${r.checked ? 'ok' : 'warn'}">${r.checked ? '確認済み' : '要確認'}</span></div>
+          <small class="mono">${r.aliases.map(esc).join('／')}</small>
+          ${r.subtitle ? `<small>サブタイトル：${esc(r.subtitle)}</small>` : ''}
+          <small>費用：${esc(r.price || '—')}</small>
+          <small>リスク：${esc(r.risk || '—')}</small>
+          <small>ダウンタイム：${esc(r.downtime || '—')}</small></section>`),
+      );
+    app.append(list);
+  }
+  app.append(
+    h(`<div class="foot"><button class="btn ghost" id="file">${icon('folder', 18)}<span>端末の Excel から読み込む</span></button></div>`),
+    h(`<p class="note center">「状態」が「確認済み」でない行は、依頼文の画面で「要確認」と表示します。</p>`),
+  );
+  $('#reload').onclick = async () => {
+    if (!dbx.isLoggedIn()) return alert('Dropbox にログインしてください。');
+    $('#reload').classList.add('spin');
+    await MS.loadMaster(true);
+    showMaster();
+  };
+  $('#file').onclick = () => {
+    const i = document.createElement('input');
+    i.type = 'file';
+    i.accept = '.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    i.onchange = async () => {
+      const f = i.files?.[0];
+      if (!f) return;
+      try {
+        MS.setMaster(MS.fromBytes(new Uint8Array(await f.arrayBuffer()), f.name));
+        toast(`${f.name} を読み込みました`);
+      } catch (e) {
+        alert(`読み込めませんでした: ${String((e as Error).message ?? e)}`);
+      }
+      showMaster();
+    };
+    i.click();
+  };
+}
+
+// =====================================================================
 // ChatGPT 依頼文
 // =====================================================================
 function showPrompt() {
@@ -1745,6 +1823,7 @@ function showPrompt() {
       <label class="fld"><span>術式</span>
         <input id="procedures" value="${esc(prompt.procedures)}" placeholder="鼻フル(肋)_貴族猫" autocomplete="off">
         <small class="note">フォルダ名の術式部分をそのまま貼れます</small></label>
+      <div class="pmatch" id="pmatch"></div>
       <div class="fld"><span>経過</span><div class="chips wrap" id="pg">${PROGRESS_OPTIONS.map((o) => chip(o.value === progress, `data-v="${o.value}"`, o.label)).join('')}</div></div>
       <div class="fld"><span>性別・範囲</span><div class="chips wrap">
         <span class="chips" id="sex">${chip(prompt.sex === '女性', '', '女性')}${chip(prompt.sex === '男性', '', '男性')}</span>
@@ -1761,10 +1840,46 @@ function showPrompt() {
     h(`<div class="foot row2">
       <button class="btn" id="copy">${icon('copy', 18)}<span>コピーする</span></button>
       <a class="btn ghost" href="https://chatgpt.com/" target="_blank" rel="noopener">ChatGPT ${icon('ext', 16)}</a></div>`),
+    h(`<h2 class="sect">投稿の最後に付ける文</h2>`),
+    h(`<p class="note">施術内容・費用・リスク・ダウンタイムを、術式マスタから作ります。キャプションの最後に貼ってください。</p>`),
+    h(`<div id="discwarn"></div>`),
+    h(`<pre class="promptbox" id="disc" aria-label="投稿の最後に付ける文"></pre>`),
+    h(`<div class="foot"><button class="btn" id="copy2">${icon('copy', 18)}<span>コピーする</span></button></div>`),
   );
   const out = $('#out');
-  const update = () => (out.textContent = buildPrompt(prompt));
+  const official = () => MS.matchedRows(MS.matchProcedures(prompt.procedures)).map((r) => r.name).join('、');
+  const update = () => {
+    out.textContent = buildPrompt(prompt, official());
+    const ms = MS.matchProcedures(prompt.procedures);
+    const rows = MS.matchedRows(ms);
+    $('#pmatch').innerHTML = !MS.master()
+      ? `<small class="note">術式マスタがまだ読み込まれていません（ツールの「術式マスタ」から）</small>`
+      : ms
+          .map((m) =>
+            m.row
+              ? `<span class="pm ${m.row.checked ? '' : 'warn'}"><b>${esc(m.token)}</b>→${esc(m.row.name)}${m.row.checked ? '' : '<em>要確認</em>'}</span>`
+              : `<span class="pm none"><b>${esc(m.token)}</b>→ マスタにありません</span>`,
+          )
+          .join('');
+    const disc = MS.disclosure(rows);
+    $('#disc').textContent = disc || '（術式マスタに当たる術式がありません）';
+    $<HTMLButtonElement>('#copy2').disabled = !disc;
+    const unchecked = rows.filter((r) => !r.checked);
+    const missing = ms.filter((m) => !m.row);
+    $('#discwarn').innerHTML =
+      unchecked.length || missing.length
+        ? alertBox(
+            [
+              unchecked.length ? `「${unchecked.map((r) => r.name).join('」「')}」は術式マスタで「要確認」です。価格・リスク文を確かめてから使ってください。` : '',
+              missing.length ? `「${missing.map((m) => m.token).join('」「')}」は術式マスタにないので、この文に入っていません。` : '',
+            ]
+              .filter(Boolean)
+              .join(' '),
+          )
+        : '';
+  };
   update();
+  void MS.loadMaster().then(() => screen === 'prompt' && update());
   const bindText = (id: string, key: 'procedures' | 'concern' | 'comment') => {
     ($(`#${id}`) as HTMLInputElement).oninput = (e) => {
       prompt[key] = (e.target as HTMLInputElement).value;
@@ -1798,10 +1913,26 @@ function showPrompt() {
   };
   toggle('rev', 'revision');
   toggle('en', 'english');
+  const copyBtn = (id: string, text: () => string) =>
+    ($(id).onclick = async () => {
+      const b = $(id);
+      try {
+        await navigator.clipboard.writeText(text());
+        b.classList.add('done');
+        $('span', b).textContent = 'コピーしました';
+        setTimeout(() => {
+          b.classList.remove('done');
+          $('span', b).textContent = 'コピーする';
+        }, 1600);
+      } catch {
+        alert('コピーできませんでした。上の文章を長押ししてコピーしてください。');
+      }
+    });
+  copyBtn('#copy2', () => MS.disclosure(MS.matchedRows(MS.matchProcedures(prompt.procedures))));
   $('#copy').onclick = async () => {
     const b = $('#copy');
     try {
-      await navigator.clipboard.writeText(buildPrompt(prompt));
+      await navigator.clipboard.writeText(buildPrompt(prompt, official()));
       b.classList.add('done');
       $('span', b).textContent = 'コピーしました';
       setTimeout(() => {

@@ -17,3 +17,6 @@ tools/validation/out/
 .claude/
 
 # ChatGPT用の作業ファイル（患者情報なし）は管理対象
+
+# HP料金表の取得結果と、作った術式マスタ（Dropboxに置く。リポジトリには入れない）
+tools/hp-prices/out/
