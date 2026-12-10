@@ -20,3 +20,6 @@ tools/validation/out/
 
 # HP料金表の取得結果と、作った術式マスタ（Dropboxに置く。リポジトリには入れない）
 tools/hp-prices/out/
+
+# 使い方ガイド（患者の写真を含むため公開しない）
+docs/guide/
