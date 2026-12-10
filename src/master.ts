@@ -14,6 +14,8 @@ export interface MasterRow {
   name: string;
   subtitle: string;
   price: string;
+  /** モニター価格（列がない表・古い保存データでは空） */
+  monitor?: string;
   risk: string;
   downtime: string;
   url: string;
@@ -32,7 +34,8 @@ const COLS: [keyof Omit<MasterRow, 'aliases' | 'checked'> | 'aliases' | 'checked
   ['aliases', /フォルダ/],
   ['name', /正式名/],
   ['subtitle', /サブタイトル/],
-  ['price', /^価格|価格（投稿/],
+  ['monitor', /モニター/],
+  ['price', /^価格|価格（投稿|^通常価格/],
   ['risk', /リスク|副作用/],
   ['downtime', /ダウンタイム/],
   ['url', /HPのページ|URL/i],
@@ -113,6 +116,7 @@ export function parseMaster(grid: string[][]): MasterRow[] {
       name: get(r, 'name'),
       subtitle: get(r, 'subtitle').replace(/^[―—-]$/, ''),
       price: get(r, 'price'),
+      monitor: get(r, 'monitor'),
       risk: get(r, 'risk'),
       downtime: get(r, 'downtime'),
       url: get(r, 'url'),
@@ -189,6 +193,29 @@ export function matchProcedures(procedures: string, m: Master | null = current):
       m?.rows.find((r) => r.aliases.some((a) => (a.endsWith('*') ? t.startsWith(norm(a.slice(0, -1))) : norm(a) === t))) ?? null;
     return { token, row };
   });
+}
+
+export interface Missing {
+  token: string; // 最初に見つかった表記
+  count: number; // この略称が出てくる患者フォルダの数
+  doctors: Record<string, number>;
+}
+/** 患者フォルダの術式のうち、表のどの行にも当たらない略称を、出てくる数の多い順に並べる */
+export function missingAliases(patients: { procedures: string; doctor: string }[], m: Master | null = current): Missing[] {
+  const by = new Map<string, Missing>();
+  for (const p of patients) {
+    const seen = new Set<string>();
+    for (const { token, row } of matchProcedures(p.procedures, m)) {
+      const k = norm(token);
+      if (row || seen.has(k)) continue;
+      seen.add(k);
+      const x = by.get(k) ?? { token, count: 0, doctors: {} };
+      x.count++;
+      x.doctors[p.doctor || '—'] = (x.doctors[p.doctor || '—'] ?? 0) + 1;
+      by.set(k, x);
+    }
+  }
+  return [...by.values()].sort((a, b) => b.count - a.count || a.token.localeCompare(b.token, 'ja'));
 }
 
 /** 一致した行（重複なし） */

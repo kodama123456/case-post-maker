@@ -42,6 +42,10 @@ export interface LabelStyle {
   position: 'auto' | 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
   font: string;
   shadow: boolean;
+  /** text = 文字だけ / pill = 角丸の地に文字（新宿の BEFORE・AFTER（術後6ヶ月）など） */
+  shape?: 'text' | 'pill';
+  /** pill の地の色 */
+  pillColor?: string;
 }
 export const DEFAULT_LABEL: LabelStyle = {
   scale: 1,
@@ -91,7 +95,26 @@ export interface Options {
   labelStyle?: Partial<LabelStyle>;
   /** 1枚ごとのまわりの枠線 */
   border?: Border | null;
+  /** 背景の黒さ（0 = 写真のまま、1 = 黒幕を真っ黒に）。blackBg のときだけ効く。省略時は 1 */
+  blackLevel?: number;
+  /** 術前の表記。省略時は BEFORE */
+  beforeLabel?: string;
+  /** 目隠しの種類: ellipse = 目ごとのぼかし（今まで） / mosaic = 両目を覆う四角いモザイク */
+  maskStyle?: 'ellipse' | 'mosaic';
+  /** 寄る部位（目元・口元・鼻・顎下）。省略時は顔全体 */
+  part?: Part | null;
 }
+
+/** 寄る部位 */
+export type Part = 'eyes' | 'mouth' | 'nose' | 'chin';
+export const PART_LABEL: Record<Part, string> = { eyes: '目元', mouth: '口元', nose: '鼻', chin: '顎下・フェイスライン' };
+/** 部位ごとに範囲を決める顔ランドマーク（478点の番号） */
+const PART_LM: Record<Part, number[]> = {
+  eyes: [33, 133, 362, 263, 70, 105, 300, 334, 159, 145, 386, 374],
+  mouth: [61, 291, 0, 17, 2, 164, 206, 426, 152],
+  nose: [168, 6, 1, 2, 98, 327, 48, 278, 129, 358],
+  chin: [152, 148, 377, 172, 397, 58, 288, 136, 365, 14],
+};
 
 /** 透過のときは PNG、それ以外は JPEG */
 export const fileTypeOf = (opt: Options) => (opt.transparent ? 'image/png' : 'image/jpeg');
@@ -228,6 +251,39 @@ function baseMatrix(
   return mul(T(CW / 2, eyeY * CH), mul(S(k), mul(T(-c.x, 0), toEye)));
 }
 
+/**
+ * 部位に寄る配置: 部位の点を囲む範囲（少し余白を足す）が枠に収まるように拡大し、中央に置く。
+ * ランドマークが取れない写真（横顔など）は、顔検出の点と顔の枠から範囲を見積もる。取れなければ null。
+ */
+function partMatrix(a: Analysis, part: Part, CW: number, CH: number): Mat | null {
+  let pts: P[] = [];
+  if (a.lm) pts = PART_LM[part].map((i) => lmPt(a, i));
+  else if (a.kp.length >= 4) {
+    const [re, le, nose, mouth] = a.kp;
+    const eyeY = (re.y + le.y) / 2, w = a.box.w;
+    const byPart: Record<Part, P[]> = {
+      eyes: [re, le, { x: re.x, y: eyeY - w * 0.18 }, { x: le.x, y: eyeY + w * 0.12 }],
+      mouth: [mouth, nose, { x: mouth.x - w * 0.28, y: mouth.y + w * 0.22 }, { x: mouth.x + w * 0.28, y: mouth.y }],
+      nose: [nose, { x: nose.x, y: eyeY }, { x: nose.x - w * 0.2, y: nose.y + w * 0.08 }, { x: nose.x + w * 0.2, y: nose.y }],
+      chin: [mouth, { x: a.cx, y: a.chin }, { x: a.box.x, y: a.chin }, { x: a.box.x + a.box.w, y: mouth.y }],
+    };
+    pts = byPart[part];
+  }
+  if (pts.length < 2) return null;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const q of pts) (x0 = Math.min(x0, q.x), y0 = Math.min(y0, q.y), x1 = Math.max(x1, q.x), y1 = Math.max(y1, q.y));
+  // 部位のまわりの余白（範囲の幅・高さに対する割合）
+  const PAD: Record<Part, [number, number]> = { eyes: [0.08, 0.7], mouth: [0.25, 0.3], nose: [0.3, 0.15], chin: [0.1, 0.25] };
+  const [px, py] = PAD[part];
+  const bw = Math.max(10, (x1 - x0) * (1 + px * 2)), bh = Math.max(10, (y1 - y0) * (1 + py * 2));
+  const k = Math.min(CW / bw, CH / bh);
+  const f = faceFrame(a);
+  const kind = f && a.lm ? Math.abs(a.yaw) < 25 : false;
+  const level = kind && f ? -Math.max(-0.17, Math.min(0.17, f.roll)) : 0;
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  return mul(T(CW / 2, CH / 2), mul(S(k), mul(Rot(level), T(-cx, -cy))));
+}
+
 /** 手動調整（枠の中央を基準に回転・拡大し、移動） */
 function adjMatrix(adj: Adjust, CW: number, CH: number): Mat {
   const r = ((adj.rot ?? 0) * Math.PI) / 180;
@@ -250,10 +306,10 @@ export function sideMatrix(
 ): Mat {
   // 自動の位置合わせ（術後を術前の顔に重ねる）までは共通。手での調整は写真ごとに独立（ほかの写真は動かない）
   const b = p.before, a = p.after;
-  const base = baseMatrix(b.shot.a, p.angle, layout, CW, CH, angleScale);
+  const base = p.part ? partMatrix(b.shot.a, p.part, CW, CH) ?? baseMatrix(b.shot.a, p.angle, layout, CW, CH, angleScale) : baseMatrix(b.shot.a, p.angle, layout, CW, CH, angleScale);
   if (which === 'before') return mul(adjMatrix(b.adj[layout], CW, CH), base);
   const al = alignMatrix(a.shot.a, b.shot.a);
-  const own = al ? mul(base, al) : baseMatrix(a.shot.a, p.angle, layout, CW, CH, angleScale);
+  const own = al ? mul(base, al) : p.part ? partMatrix(a.shot.a, p.part, CW, CH) ?? baseMatrix(a.shot.a, p.angle, layout, CW, CH, angleScale) : baseMatrix(a.shot.a, p.angle, layout, CW, CH, angleScale);
   return mul(adjMatrix(a.adj[layout], CW, CH), own);
 }
 
@@ -400,7 +456,8 @@ export function renderSide(
   c.drawImage(src, 0, 0);
   c.setTransform(1, 0, 0, 1, 0, 0);
 
-  const cut = opt.blackBg || !!opt.transparent;
+  const lvl = Math.min(1, Math.max(0, opt.blackLevel ?? 1));
+  const cut = (opt.blackBg && lvl > 0) || !!opt.transparent;
   const needPixels = cut || !!xfer;
   if (needPixels) {
     const img = c.getImageData(0, 0, CW, CH);
@@ -457,7 +514,8 @@ export function renderSide(
         }
       } else if (md) {
         const l = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2] + 0.5) | 0;
-        const k = lut[l] * (md[i + 3] / 255);
+        // 黒さ 0 = そのまま、1 = 黒幕・暗い所を真っ黒に（髪も黒に沈む）。間はなめらかに混ぜる
+        const k = 1 - lvl * (1 - lut[l] * (md[i + 3] / 255));
         if (k !== 1) {
           r *= k;
           g *= k;
@@ -472,14 +530,12 @@ export function renderSide(
   }
 
   if (opt.blurOn && side.blurs.length) {
-    applyBlur(
-      cell,
-      side.blurs.map((e) => {
-        const c = apply(M, e.cx, e.cy);
-        return { cx: c.x, cy: c.y, rx: e.rx * s * opt.blurSize, ry: e.ry * s * opt.blurSize };
-      }),
-      opt.blurStrength,
-    );
+    const ells = side.blurs.map((e) => {
+      const c = apply(M, e.cx, e.cy);
+      return { cx: c.x, cy: c.y, rx: e.rx * s * opt.blurSize, ry: e.ry * s * opt.blurSize };
+    });
+    if (opt.maskStyle === 'mosaic') applyMosaic(cell, ells);
+    else applyBlur(cell, ells, opt.blurStrength);
   }
 
   if (opt.labels && label) {
@@ -496,7 +552,24 @@ export function renderSide(
     c.textAlign = right ? 'right' : 'left';
     const x = right ? CW - pad : pad;
     const y = pos.startsWith('top') ? pad + fs : CH - pad;
-    c.fillText(label, x, y);
+    if (st.shape === 'pill') {
+      // 角丸の地に文字（地の色は pillColor、文字は color）
+      const f2 = Math.round(fs * 0.72);
+      c.font = `${f2}px ${st.font}`;
+      const tw = c.measureText(label).width;
+      const ph = Math.round(f2 * 1.7), pw = Math.round(tw + f2 * 1.6);
+      const px = right ? CW - pad - pw : pad;
+      const py = pos.startsWith('top') ? pad : CH - pad - ph;
+      c.shadowBlur = 0;
+      c.fillStyle = st.pillColor ?? 'rgba(20,24,28,.72)';
+      roundRect(c, px, py, pw, ph, ph / 2);
+      c.fill();
+      c.fillStyle = st.color;
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      c.fillText(label, px + pw / 2, py + ph / 2 + f2 * 0.04);
+      c.textBaseline = 'alphabetic';
+    } else c.fillText(label, x, y);
     c.shadowBlur = 0;
     c.textAlign = 'left';
   }
@@ -507,6 +580,42 @@ export function renderSide(
     c.strokeRect(w / 2, w / 2, CW - w, CH - w);
   }
   return cell;
+}
+
+export function roundRect(c: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
+  const rr = Math.min(r, w / 2, h / 2);
+  c.beginPath();
+  c.moveTo(x + rr, y);
+  c.arcTo(x + w, y, x + w, y + h, rr);
+  c.arcTo(x + w, y + h, x, y + h, rr);
+  c.arcTo(x, y + h, x, y, rr);
+  c.arcTo(x, y, x + w, y, rr);
+  c.closePath();
+}
+
+/** 目隠しのモザイク: 両目をまとめて覆う四角（目の楕円を包む範囲）を、粗い升目にする */
+function applyMosaic(cell: HTMLCanvasElement, ells: Ellipse[]) {
+  if (!ells.length) return;
+  const ctx = cell.getContext('2d', { willReadFrequently: true })!;
+  const W = cell.width, H = cell.height;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const e of ells) (x0 = Math.min(x0, e.cx - e.rx), y0 = Math.min(y0, e.cy - e.ry), x1 = Math.max(x1, e.cx + e.rx), y1 = Math.max(y1, e.cy + e.ry));
+  x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0));
+  x1 = Math.min(W, Math.ceil(x1)); y1 = Math.min(H, Math.ceil(y1));
+  const w = x1 - x0, h = y1 - y0;
+  if (w < 2 || h < 2) return;
+  // 升目の大きさは覆う高さの 1/4 くらい（目の形が分からない粗さ）
+  const blk = Math.max(3, Math.round(h / 4));
+  const small = document.createElement('canvas');
+  small.width = Math.max(1, Math.round(w / blk));
+  small.height = Math.max(1, Math.round(h / blk));
+  const sg = small.getContext('2d')!;
+  sg.imageSmoothingEnabled = true;
+  sg.drawImage(cell, x0, y0, w, h, 0, 0, small.width, small.height);
+  ctx.save();
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(small, 0, 0, small.width, small.height, x0, y0, w, h);
+  ctx.restore();
 }
 
 /**
@@ -552,6 +661,8 @@ export interface PairState {
   angle: Angle;
   before: Side;
   after: Side;
+  /** 寄る部位。なければ顔全体 */
+  part?: Part | null;
 }
 
 /** ペアを1枚に（scale でプレビュー用に縮小） */
@@ -564,7 +675,7 @@ export function renderPair(p: PairState, layout: Layout, opt: Options, scale = 1
   const g = colorPlan(p.before.shot.a, p.after.shot.a, opt.colorMatch);
   const sc = (m: Mat): Mat => mul(S(scale), m);
   const o = scale === 1 || !opt.border ? opt : { ...opt, border: { ...opt.border, width: opt.border.width * scale } };
-  const before = renderSide(p.before, sc(sideMatrix(p, 'before', layout, cw, ch, opt.angleScale)), CW, CH, g.before, o, 'BEFORE', layout);
+  const before = renderSide(p.before, sc(sideMatrix(p, 'before', layout, cw, ch, opt.angleScale)), CW, CH, g.before, o, opt.beforeLabel ?? 'BEFORE', layout);
   const after = renderSide(p.after, sc(sideMatrix(p, 'after', layout, cw, ch, opt.angleScale)), CW, CH, g.after, o, opt.afterLabel, layout);
   const out = canvas(Math.round(P.w * scale), Math.round(P.h * scale));
   const ctx = out.getContext('2d')!;
@@ -579,7 +690,7 @@ export function renderSingles(p: PairState, layout: Layout, opt: Options) {
   const { CW, CH } = cellSize(layout, opt.size);
   const g = colorPlan(p.before.shot.a, p.after.shot.a, opt.colorMatch);
   return {
-    before: renderSide(p.before, sideMatrix(p, 'before', layout, CW, CH, opt.angleScale), CW, CH, g.before, opt, 'BEFORE', layout),
+    before: renderSide(p.before, sideMatrix(p, 'before', layout, CW, CH, opt.angleScale), CW, CH, g.before, opt, opt.beforeLabel ?? 'BEFORE', layout),
     after: renderSide(p.after, sideMatrix(p, 'after', layout, CW, CH, opt.angleScale), CW, CH, g.after, opt, opt.afterLabel, layout),
   };
 }

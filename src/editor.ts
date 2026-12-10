@@ -5,7 +5,7 @@
  */
 import type { Ellipse } from './detect';
 import type { Angle } from './classify';
-import { NO_ADJUST, apply, invDelta, renderSide, scaleOf, type Adjust, type Layout, type Options, type Side } from './render';
+import { NO_ADJUST, apply, invDelta, renderSide, scaleOf, type Adjust, type Layout, type Options, type Part, type Side } from './render';
 import { cellMatrix, cellXfer } from './finish';
 import { icon } from './icons';
 
@@ -23,6 +23,8 @@ export interface EditorCtx {
   CW: number;
   CH: number;
   rule: Layout;
+  /** 寄る部位（部位アップのとき） */
+  part?: Part | null;
   blurOn: boolean;
   colorMatch: number;
   blurSize: number;
@@ -75,7 +77,7 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
   const k = Math.min(1, 640 / Math.max(ctx.CW * Math.min(ctx.cols, 2), ctx.CH * Math.min(ctx.rows, 2)), 900 / Math.max(ctx.CW * ctx.cols, ctx.CH * ctx.rows));
   const CW = Math.max(40, Math.round(ctx.CW * k));
   const CH = Math.max(40, Math.round(ctx.CH * k));
-  const tf = (w: Which) => cellMatrix(work, w, ctx.angle, layout, CW, CH);
+  const tf = (w: Which) => cellMatrix(work, w, ctx.angle, layout, CW, CH, ctx.part);
   const adj = (w: Which = sel): Adjust => work[w].adj[layout];
 
   // ---------- DOM ----------
@@ -130,6 +132,7 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
           <button class="ed-chip" data-a="eyeLink" aria-label="左右の目をいっしょに動かす">${icon('link', 20)}</button>
         </div>
         <div class="ed-sl">${icon('blur', 18)}<input type="range" data-c="eyeSize" min="0.04" max="0.4" step="0.005" aria-label="ぼかしの大きさ"><small data-v="eye"></small></div>
+        <div class="ed-sl"><span class="ed-sl-t">縦横</span><input type="range" data-c="eyeRatio" min="0.25" max="1.2" step="0.01" aria-label="ぼかしの縦横比（縦の長さ ÷ 横の長さ）"><small data-v="eyeRatio"></small></div>
       </section>
       <section class="ed-panel" data-p="color">
         <h3 class="ed-h">${icon('color', 16)}色合わせ</h3>
@@ -269,6 +272,11 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
     eyeSize.disabled = !target || (selBlur < 0 && !link);
     if (target && document.activeElement !== eyeSize) eyeSize.value = String(target.rx / faceW);
     q('[data-v="eye"]').textContent = target ? `${Math.round((target.rx / faceW) * 100)}` : '—';
+    const eyeRatio = q<HTMLInputElement>('[data-c="eyeRatio"]');
+    eyeRatio.disabled = eyeSize.disabled;
+    const ratio = target ? target.ry / Math.max(1e-6, target.rx) : 0.6;
+    if (target && document.activeElement !== eyeRatio) eyeRatio.value = String(ratio);
+    q('[data-v="eyeRatio"]').textContent = target ? `${Math.round(ratio * 100)}%` : '—';
     // 色
     q<HTMLInputElement>('[data-c="color"]').value = String(colorMatch);
     q('[data-v="color"]').textContent = `${Math.round(colorMatch * 100)}%`;
@@ -531,6 +539,16 @@ export function openEditor(root: HTMLElement, ctx: EditorCtx) {
     redraw(sel);
   };
   eyeSize.onchange = commit;
+  // 縦横比: 横の長さはそのままで、縦の長さを変える（細長い楕円〜丸に近い楕円）
+  const eyeRatio = q<HTMLInputElement>('[data-c="eyeRatio"]');
+  eyeRatio.oninput = () => {
+    const bl = work[sel].blurs;
+    if (!bl.length) return;
+    const idx = selBlur >= 0 ? blurTargets(selBlur) : link ? bl.map((_, j) => j) : [];
+    for (const j of idx) bl[j].ry = bl[j].rx * Number(eyeRatio.value);
+    redraw(sel);
+  };
+  eyeRatio.onchange = commit;
 
   const colorIn = q<HTMLInputElement>('[data-c="color"]');
   colorIn.oninput = () => {

@@ -16,7 +16,17 @@ const ROOT_KEY = 'case-post-maker-dropbox-root';
  * まず /症例写真 を確かめ、なければ Dropbox の検索で「症例写真」という名前のフォルダを探す。見つけた場所は端末に覚える。
  */
 let rootPath: string | null = null;
+/** 院の設定で決めた症例写真フォルダ（空なら自動で探す） */
+let rootOverride: string | null = null;
+export function setRootOverride(p: string) {
+  const v = p.trim() ? '/' + p.trim().replace(/^\/+|\/+$/g, '') : null;
+  if (v === rootOverride) return;
+  rootOverride = v;
+  rootPath = null;
+  folderCache = null;
+}
 export async function caseRoot(): Promise<string> {
+  if (rootOverride) return rootOverride;
   if (rootPath) return rootPath;
   const saved = localStorage.getItem(ROOT_KEY);
   for (const p of [saved, '/' + ROOT_NAME]) {
@@ -355,6 +365,33 @@ async function allFolders(): Promise<Entry[]> {
     folderCache = lists.flat().filter((e) => e.tag === 'folder');
   }
   return folderCache;
+}
+
+/**
+ * 症例写真フォルダの下の患者フォルダを全部集める（術式マスタの抜け確認用）。
+ * 患者フォルダに見えないフォルダ（医師・年など）だけ下へたどり、患者フォルダの中（撮影回）には入らない。
+ * 「_」で始まるフォルダ（_Aligne など）は見ない。読むのはフォルダ名だけで、写真はダウンロードしない。
+ */
+export async function scanPatients(onProgress?: (folders: number, patients: number) => void): Promise<Patient[]> {
+  const out: Patient[] = [];
+  let folders = 0;
+  let level: string[] = [await caseRoot()];
+  for (let depth = 0; depth < 4 && level.length; depth++) {
+    const next: string[] = [];
+    for (let i = 0; i < level.length; i += 6) {
+      const lists = await Promise.all(level.slice(i, i + 6).map((p) => listFolder(p).catch(() => [] as Entry[])));
+      for (const e of lists.flat()) {
+        if (e.tag !== 'folder' || e.name.startsWith('_')) continue;
+        folders++;
+        const p = depth > 0 ? parsePatient(e) : null; // 1階層目は医師のフォルダ
+        if (p) out.push(p);
+        else next.push(e.path);
+      }
+      onProgress?.(folders, out.length);
+    }
+    level = next;
+  }
+  return out;
 }
 
 export interface Session {
