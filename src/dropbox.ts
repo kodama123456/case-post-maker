@@ -41,7 +41,7 @@ export async function caseRoot(): Promise<string> {
   return remember(hits[0]);
 }
 export const NO_ROOT =
-  'このDropboxアカウントからは「症例写真」フォルダが見えません。症例写真フォルダがこのアカウントに共有されているか（チームフォルダのメンバーに入っているか）を確認してください。';
+  'このアカウントでは「症例写真」フォルダが見つかりません。個人の Dropbox で入っているかもしれません。会社のアカウントでログインし直してください。';
 function remember(p: string) {
   rootPath = p;
   try {
@@ -82,16 +82,42 @@ const stored = (): { refresh?: string } => {
   }
 };
 export const isLoggedIn = () => !!stored().refresh;
-export function logout() {
+/** ログアウトした後の次のログインでは、Dropbox にログインし直してもらう（別のアカウントを選べるように） */
+const RELOGIN = 'case-post-maker-dropbox-relogin';
+
+/** この端末のログインを消す（Dropbox 側の許可はそのまま。ログインが切れたときなどに使う） */
+function forget() {
   rootPath = null;
   try {
     localStorage.removeItem(ROOT_KEY);
+    localStorage.setItem(RELOGIN, '1');
   } catch {
     /* noop */
   }
   localStorage.removeItem(KEY);
   access = null;
   root = undefined;
+  acct = null;
+}
+
+/**
+ * ログアウト。Dropbox 側でもこのアプリの許可（アクセストークンと refresh token）を無効にしてから、端末の記録を消す。
+ * 通信できなくても端末の記録は必ず消す。
+ */
+export async function logout() {
+  try {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 5000);
+    const tk = await token();
+    await fetch('https://api.dropboxapi.com/2/auth/token/revoke', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tk}` },
+      signal: ctl.signal,
+    }).finally(() => clearTimeout(t));
+  } catch {
+    /* 無効にできなくても、端末からは消す */
+  }
+  forget();
 }
 
 const b64url = (buf: ArrayBuffer) =>
@@ -110,7 +136,11 @@ export async function login() {
     token_access_type: 'offline',
     scope: SCOPES,
     redirect_uri: redirectUri(),
+    // 許可の画面を毎回出す（どのアカウントで入るのかが画面に出る）
+    force_reapprove: 'true',
   });
+  // ログアウトした後は、Dropbox にログインし直してもらう（前のアカウントのまま入ってしまわないように）
+  if (localStorage.getItem(RELOGIN)) q.set('force_reauthentication', 'true');
   location.href = 'https://www.dropbox.com/oauth2/authorize?' + q;
 }
 
@@ -135,6 +165,9 @@ export async function handleRedirect(): Promise<boolean> {
   });
   if (!res.ok) throw new Error(`Dropbox ログイン失敗（${res.status}）`);
   const j = await res.json();
+  // 前のアカウントの情報が残らないようにしてから保存する
+  forget();
+  localStorage.removeItem(RELOGIN);
   localStorage.setItem(KEY, JSON.stringify({ refresh: j.refresh_token }));
   access = { token: j.access_token, exp: Date.now() + (j.expires_in - 60) * 1000 };
   return true;
@@ -149,7 +182,7 @@ async function token() {
     body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refresh, client_id: DROPBOX_APP_KEY }),
   });
   if (res.status === 400 || res.status === 401) {
-    logout();
+    forget();
     throw new Error('Dropbox のログインが切れました。もう一度ログインしてください');
   }
   if (!res.ok) throw new Error(`Dropbox に接続できません（${res.status}）`);
@@ -163,16 +196,37 @@ const headerJson = (v: unknown) => JSON.stringify(v).replace(/[\u007f-￿]/g, (c
 
 /** チームアカウントならチームのルート（チームフォルダが見える場所）を基準にする */
 async function pathRoot(): Promise<Record<string, string>> {
-  if (root === undefined) {
-    const r = await fetch('https://api.dropboxapi.com/2/users/get_current_account', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${await token()}` },
-    });
-    if (!r.ok) throw new Error(`Dropbox のアカウント情報を取得できません（${r.status}）`);
-    const info = (await r.json()).root_info;
-    root = info.root_namespace_id !== info.home_namespace_id ? info.root_namespace_id : null;
-  }
+  if (root === undefined) await account();
   return root ? { 'Dropbox-API-Path-Root': headerJson({ '.tag': 'root', root }) } : {};
+}
+
+export interface Account {
+  name: string;
+  email: string;
+  /** チーム（会社）のアカウントならチーム名。個人のアカウントなら空 */
+  team: string;
+}
+let acct: Promise<Account> | null = null;
+/** ログイン中のアカウント（名前・メールアドレス）。一度取ったらログアウトまで使い回す */
+export function account(): Promise<Account> {
+  if (!acct) {
+    const p = (async () => {
+      const r = await fetch('https://api.dropboxapi.com/2/users/get_current_account', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${await token()}` },
+      });
+      if (!r.ok) throw new Error(`Dropbox のアカウント情報を取得できません（${r.status}）`);
+      const j = await r.json();
+      const info = j.root_info;
+      root = info.root_namespace_id !== info.home_namespace_id ? info.root_namespace_id : null;
+      return { name: j.name?.display_name ?? '', email: j.email ?? '', team: j.team?.name ?? '' };
+    })();
+    acct = p;
+    p.catch(() => {
+      if (acct === p) acct = null; // 失敗したら次に取り直す
+    });
+  }
+  return acct;
 }
 
 async function rpc(endpoint: string, body: unknown) {

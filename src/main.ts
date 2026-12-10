@@ -261,9 +261,23 @@ function showTop(error = '') {
   );
   if (modelsState === 'loading') app.append(h(`<p class="note busy">顔の解析を準備中…（初回のみ少し時間がかかります）</p>`));
   if (modelsState === 'error') app.append(h(alertBox('解析の準備に失敗しました。ネットにつないで再読み込みしてください。')));
-  if (error) app.append(h(alertBox(error)));
+  const noRoot = logged && error === dbx.NO_ROOT;
+  if (error && !noRoot) app.append(h(alertBox(error)));
   const results = h(`<div class="results"></div>`);
-  if (logged) {
+  if (noRoot) {
+    // 症例写真フォルダが見えないアカウント（個人の Dropbox など）で入っている → ログインし直してもらう
+    app.append(
+      h(`<section class="card">${alertBox(error)}<p class="note" id="who"></p>
+        <button class="btn" id="relogin">別のアカウントでログインし直す</button>
+        <p class="note">ボタンを押すと、いまのアカウントからログアウトして Dropbox のログイン画面に移ります。会社のアカウントを選んでください。</p></section>`),
+    );
+    $('#relogin').onclick = async () => {
+      $<HTMLButtonElement>('#relogin').disabled = true;
+      await dbx.logout();
+      dbx.login().catch((e) => showTop(String(e.message ?? e)));
+    };
+  } else if (logged) {
+    app.append(h(`<p class="note" id="who"></p>`));
     app.append(
       h(`<label class="search">${icon('search', 20)}<input id="q" type="search" enterkeyhint="search" autocomplete="off" autocapitalize="off"
         value="${esc(query)}" placeholder="カルテ番号 または 名前" aria-label="カルテ番号 または 名前"></label>`),
@@ -312,12 +326,26 @@ function showTop(error = '') {
   });
   home.append(h(`<p class="note center">${icon('lock', 14)}写真はこの端末の中だけで処理し、外部には送信しません。</p>`));
 
-  $('#logout').onclick = () => {
-    if (!confirm('この端末の Dropbox ログインを解除しますか？')) return;
-    dbx.logout();
+  $('#logout').onclick = async () => {
+    if (!confirm('Dropbox からログアウトしますか？\n次にログインするときは、Dropbox のログイン画面で入り直します（別のアカウントも選べます）。')) return;
+    $<HTMLButtonElement>('#logout').disabled = true;
+    await dbx.logout();
     showTop();
   };
   if (!logged) return;
+  // どのアカウントで入っているかを出す。症例写真フォルダが見えなければ、ログインし直しを案内する
+  dbx
+    .account()
+    .then((a) => {
+      const who = $('#who');
+      if (!who || screen !== 'top') return;
+      who.innerHTML = `${icon('lock', 14)}ログイン中: <b>${esc(a.name || '—')}</b>${a.email ? `（${esc(a.email)}）` : ''}${a.team ? ` · ${esc(a.team)}` : ''}`;
+    })
+    .catch(() => {});
+  if (noRoot) return;
+  dbx.caseRoot().catch((e) => {
+    if ((e as Error).message === dbx.NO_ROOT && screen === 'top') showTop(dbx.NO_ROOT);
+  });
   const q = $<HTMLInputElement>('#q');
   let timer = 0;
   let seqNo = 0;
