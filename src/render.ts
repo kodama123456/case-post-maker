@@ -618,8 +618,12 @@ function applyMosaic(cell: HTMLCanvasElement, ells: Ellipse[]) {
   ctx.restore();
 }
 
+/** 塗る色のうち、目の中の色の割合（残りはまわりの肌の色）。小さいほど明るいが、0.4 くらいからまつ毛が透ける */
+const MIX = 0.55;
+
 /**
- * 目元ぼかし（過去の投稿と同じ見た目）: 楕円の中の平均色（黒目・まつ毛を含む）で塗り、ふちだけなめらかにする。
+ * 目元ぼかし（過去の投稿と同じ見た目）: 目の中の平均色と、まわりの肌の色を混ぜた色で塗り、ふちをなめらかにする。
+ * 目の中の平均（黒目・まつ毛を含む）だけで塗ると暗く沈むので、肌の色を半分ほど混ぜて明るくする。
  * strength 1〜10 は、ふちのなめらかさ（大きいほど広くぼかす）。
  */
 function applyBlur(cell: HTMLCanvasElement, ells: Ellipse[], strength: number) {
@@ -627,28 +631,38 @@ function applyBlur(cell: HTMLCanvasElement, ells: Ellipse[], strength: number) {
   const W = cell.width, H = cell.height;
   const src = ctx.getImageData(0, 0, W, H).data;
   const soft = Math.min(0.6, 0.15 + strength * 0.04);
+  const mix = (a: number[], b: number[], t: number) => a.map((v, i) => Math.round(v * (1 - t) + b[i] * t)).join(',');
   for (const e of ells) {
-    // 楕円内の平均色（中心寄り 80% の範囲）
-    let r = 0, g = 0, b = 0, n = 0;
-    const x0 = Math.max(0, Math.floor(e.cx - e.rx)), x1 = Math.min(W, Math.ceil(e.cx + e.rx));
-    const y0 = Math.max(0, Math.floor(e.cy - e.ry)), y1 = Math.min(H, Math.ceil(e.cy + e.ry));
+    // 楕円の中（中心寄り 80%）の平均と、楕円のすぐ外の輪の明るいほう 6 割（眉・まつ毛・髪を除いた肌）の平均
+    const inner: number[] = [0, 0, 0];
+    let n = 0;
+    const ring: [number, number, number, number][] = [];
+    const x0 = Math.max(0, Math.floor(e.cx - e.rx * 1.6)), x1 = Math.min(W, Math.ceil(e.cx + e.rx * 1.6));
+    const y0 = Math.max(0, Math.floor(e.cy - e.ry * 1.6)), y1 = Math.min(H, Math.ceil(e.cy + e.ry * 1.6));
     for (let y = y0; y < y1; y++) {
       for (let x = x0; x < x1; x++) {
         const dx = (x - e.cx) / e.rx, dy = (y - e.cy) / e.ry;
-        if (dx * dx + dy * dy > 0.64) continue;
+        const d = dx * dx + dy * dy;
         const i = (y * W + x) * 4;
-        r += src[i]; g += src[i + 1]; b += src[i + 2]; n++;
+        if (d <= 0.64) {
+          inner[0] += src[i]; inner[1] += src[i + 1]; inner[2] += src[i + 2]; n++;
+        } else if (d >= 1.2 && d <= 2.4) {
+          ring.push([src[i], src[i + 1], src[i + 2], src[i] * 0.3 + src[i + 1] * 0.59 + src[i + 2] * 0.11]);
+        }
       }
     }
     if (!n) continue;
-    const col = `${Math.round(r / n)},${Math.round(g / n)},${Math.round(b / n)}`;
+    const eye = inner.map((v) => v / n);
+    ring.sort((a, b) => b[3] - a[3]);
+    const top = ring.slice(0, Math.max(1, Math.round(ring.length * 0.6)));
+    const skin = ring.length ? [0, 1, 2].map((k) => top.reduce((t, p) => t + p[k], 0) / top.length) : eye;
     ctx.save();
     ctx.translate(e.cx, e.cy);
     ctx.scale(1, e.ry / Math.max(1, e.rx));
     const gr = ctx.createRadialGradient(0, 0, 0, 0, 0, e.rx);
-    gr.addColorStop(0, `rgba(${col},1)`);
-    gr.addColorStop(1 - soft, `rgba(${col},1)`);
-    gr.addColorStop(1, `rgba(${col},0)`);
+    gr.addColorStop(0, `rgba(${mix(skin, eye, MIX)},1)`);
+    gr.addColorStop(1 - soft, `rgba(${mix(skin, eye, MIX)},1)`);
+    gr.addColorStop(1, `rgba(${mix(skin, eye, MIX)},0)`);
     ctx.fillStyle = gr;
     ctx.beginPath();
     ctx.arc(0, 0, e.rx, 0, Math.PI * 2);
