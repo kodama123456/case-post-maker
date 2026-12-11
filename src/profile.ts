@@ -83,7 +83,7 @@ const clinic = (id: string, name: string, handle: string, match: string, o: Part
   ...o,
 });
 const seedClinics = (): Clinic[] => [
-  clinic('ginza', '銀座', 'zetith.aki', '銀'),
+  clinic('ginza', '銀座', 'zetith_official', '銀'),
   clinic('ikebukuro', '池袋', 'zetith_ikebukuro', '池'),
   clinic('shinjuku', '新宿', 'zetith_shinjuku', '新', { labelWord: 'enja', labelShape: 'pill' }),
   clinic('osaka', '大阪', 'zetithbeautyclinic_osaka', '心'),
@@ -112,7 +112,9 @@ const write = (k: string, v: unknown) => {
   }
 };
 
-export let clinics: Clinic[] = read(CKEY, seedClinics).map((c) => ({ ...clinic(c.id, c.name, c.handle, c.match), ...c }));
+/** 以前の初期値で銀座院に守屋先生のアカウントが入っていたのを、院のアカウントに直す（自分で書き換えた値はそのまま） */
+const fixHandle = (c: Clinic): Clinic => (c.id === 'ginza' && c.handle === 'zetith.aki' ? { ...c, handle: 'zetith_official' } : c);
+export let clinics: Clinic[] = read(CKEY, seedClinics).map((c) => fixHandle({ ...clinic(c.id, c.name, c.handle, c.match), ...c }));
 export let doctors: Doctor[] = read(DKEY, () => [] as Doctor[]);
 let active = read(AKEY, () => ({ clinic: 'ginza', doctor: '' }));
 
