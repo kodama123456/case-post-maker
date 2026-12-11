@@ -212,6 +212,22 @@ function faceFrame(a: Analysis) {
 }
 
 /**
+ * 頭頂部の高さ。顔に寄って撮った写真で頭の上が写真の外に切れているときは、写真の上端を頭頂部とすると
+ * 頭を小さく見積もって大きく写ってしまうので、顔の大きさから見積もる。
+ * 頭頂部〜顎先は、目の中心〜顎先のおよそ 2.1 倍、顔の枠の幅のおよそ 1.5 倍（横顔は 1.6 倍）で、向きによらずほぼ一定。
+ */
+function headTop(a: Analysis, kind: Kind): number {
+  if (a.top > a.h * 0.01) return a.top;
+  let est = 0;
+  if (a.lm) {
+    const e = { x: (lmPt(a, 33).x + lmPt(a, 263).x) / 2, y: (lmPt(a, 33).y + lmPt(a, 263).y) / 2 };
+    const c = lmPt(a, 152);
+    est = Math.hypot(c.x - e.x, c.y - e.y) * 2.1;
+  } else if (a.faceFound) est = a.box.w * (kind === 'profile' ? 1.6 : 1.52);
+  return est > 0 ? Math.min(a.top, a.chin - est) : a.top;
+}
+
+/**
  * 1枚目（術前）の基本の配置。
  *  正面・斜め・横: 頭全体（頭頂部〜顎先）の高さで大きさを決め、頭頂部の位置をそろえる（向きで大きさが変わりにくい）。
  *  あおり・頭頂部が取れない写真: 目の高さと「目〜顎先」の長さで決める。
@@ -236,11 +252,12 @@ function baseMatrix(
   const level = kind === 'front' || kind === 'aori' ? -Math.max(-0.17, Math.min(0.17, f.roll)) : 0;
   const cx = (f.x0 + f.x1) / 2;
   const fitW = (k: number) => Math.min(k, (0.9 * CW) / Math.max(1, f.x1 - f.x0));
-  const headH = a.chin - a.top;
+  const top = headTop(a, kind);
+  const headH = a.chin - top;
   if (kind !== 'aori' && a.faceFound && headH > 10) {
     // 頭頂部（の真上の顔の中心）を軸に回転 → 拡大 → 頭頂部を所定の位置へ
     const k = fitW(((L.head * CH) / headH) * adjK);
-    const toTop = mul(Rot(level), T(-cx, -a.top));
+    const toTop = mul(Rot(level), T(-cx, -top));
     return mul(T(CW / 2, L.top * CH), mul(S(k), toTop));
   }
   const faceH = Math.hypot(f.chin.x - f.eye.x, f.chin.y - f.eye.y);
